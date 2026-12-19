@@ -1,0 +1,34 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "GpuTempMon: window (--ui)",
+            "type": "clr",
+            "request": "launch",
+            "preLaunchTask": "build",
+            "program": "${workspaceFolder}/src/GpuTempMon/bin/Debug/net48/GpuTempMon.exe",
+            "args": [ "--ui" ],
+            "cwd": "${workspaceFolder}/src/GpuTempMon/bin/Debug/net48"
+        },
+        {
+            "name": "GpuTempMon: self-test (--once)",
+            "type": "clr",
+            "request": "launch",
+            "preLaunchTask": "build",
+            "program": "${workspaceFolder}/src/GpuTempMon/bin/Debug/net48/GpuTempMon.exe",
+            "args": [ "--once" ],
+            "cwd": "${workspaceFolder}/src/GpuTempMon/bin/Debug/net48",
+            "internalConsoleOptions": "openOnFirstSessionStart"
+        },
+        {
+            "name": "GpuTempMon: diagnostics (--diag)",
+            "type": "clr",
+            "request": "launch",
+            "preLaunchTask": "build",
+            "program": "${workspaceFolder}/src/GpuTempMon/bin/Debug/net48/GpuTempMon.exe",
+            "args": [ "--diag" ],
+            "cwd": "${workspaceFolder}/src/GpuTempMon/bin/Debug/net48",
+            "internalConsoleOptions": "openOnFirstSessionStart"
+        }
+    ]
+}

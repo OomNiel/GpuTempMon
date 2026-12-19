@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    GpuTempMon - GPU temperature overlay for Windows 11.
+    SDK-style project targeting .NET Framework 4.8 x64, which ships with
+    Windows 11, so the produced GpuTempMon.exe needs no runtime install.
+
+    Build with:  dotnet build      (or Ctrl+Shift+B in VS Code)
+    Modes and run commands: see README.md
+  -->
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>GpuTempMon</AssemblyName>
+    <Version>0.1.0</Version>
+    <RootNamespace>GpuTempMon</RootNamespace>
+    <!-- Keep the source compatible with the legacy bare-csc build documented
+         in Program.cs (no modern language features). -->
+    <LangVersion>7.3</LangVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- WMI last-resort temperature reader (Win32_TemperatureProbe). -->
+    <Reference Include="System.Management" />
+  </ItemGroup>
+
+  <!-- Runtime-only dependencies for the LibreHardwareMonitor reader. They are
+       loaded by reflection from the exe directory, so they only need to be
+       copied next to the output. Link flattens libs\ into the output root. -->
+  <ItemGroup>
+    <None Include="libs\*.dll" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

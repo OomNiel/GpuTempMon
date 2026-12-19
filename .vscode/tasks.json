@@ -1,0 +1,58 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "build",
+            "detail": "dotnet build (Debug)",
+            "type": "process",
+            "command": "dotnet",
+            "args": [ "build", "${workspaceFolder}/GpuTempMon.slnx", "--nologo" ],
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "build (Release)",
+            "detail": "dotnet build -c Release",
+            "type": "process",
+            "command": "dotnet",
+            "args": [ "build", "${workspaceFolder}/GpuTempMon.slnx", "-c", "Release", "--nologo" ],
+            "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "run: window (--ui)",
+            "detail": "Launch the resizable temperature window",
+            "type": "process",
+            "command": "dotnet",
+            "args": [ "run", "--project", "${workspaceFolder}/src/GpuTempMon", "--no-build", "--", "--ui" ],
+            "dependsOn": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "run: self-test (--once)",
+            "detail": "Print current GPU temperatures once",
+            "type": "process",
+            "command": "dotnet",
+            "args": [ "run", "--project", "${workspaceFolder}/src/GpuTempMon", "--no-build", "--", "--once" ],
+            "dependsOn": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "run: diagnostics (--diag)",
+            "detail": "Probe every temperature reader and ADL2 sensor indices",
+            "type": "process",
+            "command": "dotnet",
+            "args": [ "run", "--project", "${workspaceFolder}/src/GpuTempMon", "--no-build", "--", "--diag" ],
+            "dependsOn": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "run: daemon (--daemon)",
+            "detail": "Session-0 injector loop (what Task Scheduler runs at startup)",
+            "type": "process",
+            "command": "dotnet",
+            "args": [ "run", "--project", "${workspaceFolder}/src/GpuTempMon", "--no-build", "--", "--daemon" ],
+            "dependsOn": "build",
+            "problemMatcher": []
+        }
+    ]
+}

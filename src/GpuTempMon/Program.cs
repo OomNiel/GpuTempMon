@@ -1,0 +1,1775 @@
+/*
+ * GpuTempMon.cs - GPU temperature overlay for Windows 11.
+ *
+ *   GpuTempMon.exe           Temperature window (default - also what a double-click runs):
+ *                            resizable frame, huge colour-coded reading. "--ui" is an alias.
+ *                            While the window runs, the readings are also served to the LAN
+ *                            (see below) unless --no-server is given.
+ *   GpuTempMon.exe --daemon  Runs as SYSTEM in session 0 (Task Scheduler "At startup") and
+ *                            injects the --ui process into the interactive session so it is
+ *                            visible before the user signs in. Closing the window (STOP
+ *                            button or the X) keeps it closed until the next boot.
+ *   GpuTempMon.exe --once    Print current readings once (self-test).
+ *
+ * LAN access (the servers run with the window; both ports move with --port N):
+ *   http://<ip>:8597/          web dashboard, auto-refreshing every 5 s
+ *   http://<ip>:8597/api/temp  JSON with every sensor reading
+ *   tcp  <ip>:8598             JSON lines: snapshot on connect and every 5 s;
+ *                              send any line to request one now, "quit" to close.
+ *   --port N                   http on N, tcp on N+1 (default N = 8597)
+ *   --no-server                window only, no LAN servers
+ *
+ * Strata: while the Strata terminal engine runs, its AI activity ("thinking",
+ * "writing a tool call", ...) and tok/s are shown in the window footer, on the
+ * web dashboard and as the "ai" field of the JSON API.
+ *
+ * Build with the .NET SDK (recommended):
+ *   dotnet build
+ *
+ * Legacy single-file build (no SDK needed, .NET Framework 4.8 ships with
+ * Windows 11):
+ *   csc /nologo /platform:x64 /optimize+ /target:winexe /out:GpuTempMon.exe Program.cs
+ *       /r:System.dll /r:System.Core.dll /r:System.Drawing.dll
+ *       /r:System.Windows.Forms.dll /r:System.Management.dll
+ */
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Management;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        try { Native.SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { } // PerMonitorV2
+
+        string mode = args.FirstOrDefault(a => a.StartsWith("--", StringComparison.Ordinal)) ?? "";
+
+        // LAN server options: --port N (http on N, tcp on N+1) and --no-server.
+        int port = 0;
+        bool serve = true;
+        bool noServer = false;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (string.Equals(args[i], "--port", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                int p;
+                if (int.TryParse(args[i + 1], out p) && p >= 1 && p <= 65534) port = p;
+            }
+            else if (string.Equals(args[i], "--no-server", StringComparison.OrdinalIgnoreCase))
+            { serve = false; noServer = true; }
+        }
+        PortArg = port;         // the daemon forwards both to the UI process it injects
+        NoServerArg = noServer;
+
+        switch (mode.ToLowerInvariant())
+        {
+            case "--daemon": return Daemon.Run();
+	    case "--once": return Once();
+	    case "--diag": return Diag();
+            default:         return Ui.Run(port, serve);   // no arguments (double-click) or --ui: the window itself
+        }
+    }
+
+    // --port value from the command line (0 = none). Daemon.TryLaunchUi appends
+    // it to the UI command line, so a scheduled task can pin the LAN ports.
+    internal static int PortArg;
+    internal static bool NoServerArg;
+
+    private static int Once()
+    {
+        try { Native.AttachConsole(-1); } catch { }
+        Console.Error.WriteLine(Native.ConsoleAvailable ? "ok" : "no console");
+        var r = Gpu.Read();
+        Console.WriteLine(r == null || r.Count == 0
+            ? "No temperature sensor found."
+            : string.Join("  |  ", r.Select(x => x.Name + " = " + x.TempC + " C")));
+        return 0;
+    }
+    private static int Diag()
+    {
+        try { if (!Native.AttachConsole(-1)) Native.AllocConsole(); } catch { }
+
+        Console.WriteLine("64-bit process : " + Environment.Is64BitProcess);
+        Console.WriteLine("atiadlxx.dll   : " + (Native.LoadLibrary("atiadlxx.dll") != IntPtr.Zero));
+        Console.WriteLine("nvml.dll       : " + (Native.LoadLibrary("nvml.dll")     != IntPtr.Zero));
+
+        Console.WriteLine();
+        Console.WriteLine("[NVML]  " + Fmt(Nvml.Read()));
+        Console.WriteLine("[LHM]   " + Fmt(Lhm.Read()));
+        Console.WriteLine("        " + (Lhm.LastError ?? ""));
+        Console.WriteLine("[ADL2]  " + Fmt(AmdAdl2.Read()));
+        Console.WriteLine("[WMI]   " + Fmt(Wmi.Read()));
+
+        Console.WriteLine();
+        Console.WriteLine("ADL2 raw probe (trim AmdAdl2.TempIndices to match a real reading):");
+        foreach (var r in AmdAdl2.ProbeAll()) Console.WriteLine("   " + r.Name);
+
+        return 0;
+    }
+
+    private static string Fmt(List<Gpu.Reading> r)
+    {
+        return (r == null || r.Count == 0)
+            ? "no data"
+            : string.Join("  |  ", r.Select(x => x.Name + " = " + x.TempC + " C"));
+    }
+}
+
+/* ============================ SESSION-0 DAEMON ============================ */
+
+internal static class Daemon
+{
+    private static readonly string LogDir =
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GpuTempMon");
+    private static readonly string LogPath = Path.Combine(LogDir, "daemon.log");
+
+    public static int Run()
+    {
+        bool first;
+        using (new Mutex(true, @"Global\GpuTempMon.Daemon", out first))
+        {
+            if (!first) return 0;
+            Log("daemon start pid=" + Process.GetCurrentProcess().Id);
+
+            uint runningSession = 0;
+            uint stoppedSession = 0;      // session whose UI the user closed; stay closed there
+            Process ui = null;
+
+            while (true)
+            {
+                try
+                {
+                    uint session = Native.WTSGetActiveConsoleSessionId();
+                    if (session == 0) { Thread.Sleep(5000); continue; }        // no one at the console
+
+                    if (ui != null && !ui.HasExited)
+                    {
+                        if (session == runningSession) { Thread.Sleep(3000); continue; }
+                        try { ui.Kill(); } catch { }   // session changed (sign-out / sign-in)
+                        ui = null;
+                    }
+                    else if (ui != null && ui.HasExited)
+                    {
+                        // The UI we launched has exited. Treat that as a user
+                        // shutdown and keep it closed for this session; it
+                        // reopens on the next boot (the task runs at startup)
+                        // or when a new session appears.
+                        stoppedSession = runningSession;
+                        ui = null;
+                        Log("ui exited; staying closed for session " + runningSession);
+                    }
+
+                    if (session == stoppedSession) { Thread.Sleep(5000); continue; }
+
+                    ui = TryLaunchUi(session);
+                    runningSession = session;
+                    stoppedSession = 0;
+                    if (ui != null) Log("ui pid=" + ui.Id + " session=" + session);
+                    else Thread.Sleep(5000);
+                }
+                catch (Exception ex) { Log("error: " + ex.Message); Thread.Sleep(5000); }
+            }
+        }
+    }
+
+    private static Process TryLaunchUi(uint sessionId)
+    {
+        IntPtr userToken = IntPtr.Zero;
+
+        // Normal path: token of the user logged into that session.
+        if (!Native.WTSQueryUserToken(sessionId, out userToken) || userToken == IntPtr.Zero)
+            userToken = TokenOfSessionProcess(sessionId);   // works on the pre-logon screen
+        if (userToken == IntPtr.Zero) return null;
+
+        IntPtr primary = IntPtr.Zero;
+        Native.DuplicateTokenEx(userToken, Native.TOKEN_ASSIGN_PRIMARY | Native.TOKEN_DUPLICATE | Native.TOKEN_QUERY,
+            IntPtr.Zero, Native.SecurityImpersonation, Native.TokenPrimary, out primary);
+        Native.CloseHandle(userToken);
+        if (primary == IntPtr.Zero) return null;
+
+        try
+        {
+            string exe = Process.GetCurrentProcess().MainModule.FileName;
+            var si = new Native.STARTUPINFO();
+            si.cb = Marshal.SizeOf(typeof(Native.STARTUPINFO));
+            si.lpDesktop = "WinSta0\\Default";   // session-1 window station; UI re-targets the active desktop itself
+
+            // Forward inherited LAN options so the UI serves on the same ports.
+            StringBuilder cmdline = new StringBuilder("\"" + exe + "\" --ui");
+            if (Program.PortArg > 0) cmdline.Append(" --port " + Program.PortArg);
+            if (Program.NoServerArg) cmdline.Append(" --no-server");
+
+            var pi = new Native.PROCESS_INFORMATION();
+            bool ok = Native.CreateProcessAsUser(primary, null,
+                cmdline,
+                IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, Path.GetDirectoryName(exe),
+                ref si, out pi);
+
+            return ok ? Process.GetProcessById(pi.dwProcessId) : null;
+        }
+        finally { Native.CloseHandle(primary); }
+    }
+
+    // Fallback for the logon screen, where no user token exists yet: borrow the token of
+    // a process that already runs in that session (LogonUI.exe is the preferred donor).
+    private static IntPtr TokenOfSessionProcess(uint sessionId)
+    {
+        IntPtr info; uint count;
+        if (!Native.WTSEnumerateProcesses(IntPtr.Zero, 0, 1, out info, out count)) return IntPtr.Zero;
+        try
+        {
+            int size = Marshal.SizeOf(typeof(Native.WTS_PROCESS_INFO));
+            IntPtr fallback = IntPtr.Zero;
+
+            for (int i = 0; i < count; i++)
+            {
+                var wpi = (Native.WTS_PROCESS_INFO)Marshal.PtrToStructure(info + i * size, typeof(Native.WTS_PROCESS_INFO));
+                if (wpi.SessionId != (int)sessionId) continue;
+
+                string name = wpi.pProcessName == IntPtr.Zero ? "" : Marshal.PtrToStringUni(wpi.pProcessName);
+                IntPtr hProc = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, wpi.ProcessId);
+                if (hProc == IntPtr.Zero) continue;
+
+                IntPtr tk;
+                bool got = Native.OpenProcessToken(hProc, Native.TOKEN_QUERY, out tk);
+                Native.CloseHandle(hProc);
+                if (!got || tk == IntPtr.Zero) continue;
+
+                IntPtr primary;
+                Native.DuplicateTokenEx(tk, Native.TOKEN_ASSIGN_PRIMARY | Native.TOKEN_DUPLICATE | Native.TOKEN_QUERY,
+                    IntPtr.Zero, Native.SecurityImpersonation, Native.TokenPrimary, out primary);
+                Native.CloseHandle(tk);
+                if (primary == IntPtr.Zero) continue;
+
+                if (name.EndsWith("logonui.exe", StringComparison.OrdinalIgnoreCase)) return primary;
+                if (fallback == IntPtr.Zero) fallback = primary;
+            }
+            return fallback;
+        }
+        finally { Native.WTSFreeMemory(info); }
+    }
+
+    internal static void Log(string msg)
+    {
+        string line = DateTime.Now.ToString("s") + "  " + msg + Environment.NewLine;
+        try
+        {
+            Directory.CreateDirectory(LogDir);
+            File.AppendAllText(LogPath, line);
+        }
+        catch
+        {
+            // daemon.log is owned by SYSTEM when the daemon created it, so the
+            // interactive UI process may not be able to append to it. Keep the
+            // log reachable for the user in that case.
+            try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "GpuTempMon.log"), line); }
+            catch { }
+        }
+    }
+}
+
+/* ================================ OVERLAY UI ================================ */
+
+internal static class Ui
+{
+    public static int Run(int port, bool serve)
+    {
+        bool first;
+        using (new Mutex(true, @"Global\GpuTempMon.Ui", out first))
+        {
+            if (!first) return 0;          // a window is already running - don't open a second one
+
+            // Surface UI-thread exceptions in the log instead of letting the
+            // default ThreadExceptionDialog mask them (the dialog can die
+            // itself on a font query, taking the whole process with it).
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e)
+            { Daemon.Log("ui exception: " + e.Exception); };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
+            { Daemon.Log("fatal exception: " + e.ExceptionObject); };
+
+            Application.EnableVisualStyles();
+
+            // Serve the readings to the LAN while the window is open.
+            if (serve) Server.Start(port > 0 ? port : Server.DefaultPort);
+
+            // Follow Default <-> Winlogon (login screen): create the window on
+            // the active desktop and re-create it whenever that desktop
+            // changes, so it is visible before sign-in and back afterwards.
+            while (true)
+            {
+                Native.AttachToInputDesktop();
+                Overlay f = new Overlay();
+                Application.Run(f);
+                if (!f.SwitchDesktop) break;   // ESC / close ends the loop
+            }
+        }
+        return 0;
+    }
+}
+
+internal sealed class Overlay : Form
+{
+    private readonly Label _head = new Label();
+    private readonly Label _big  = new Label();
+    private readonly FootLabel _foot = new FootLabel();
+    private readonly Button _stop = new Button();
+    private Thread _worker;
+    private bool _exiting;
+    private Font _bigFont;       // the font DoLayout created for _big (null until first layout)
+
+    // Desktop-follow state: the desktop the window handle lives on, the watch
+    // timer that notices a switch (sign-in: Winlogon -> Default, lock screen
+    // back), and the flag that asks Ui.Run to re-create the window.
+    private string _desktopName;
+    private System.Windows.Forms.Timer _desktopWatch;
+    internal bool SwitchDesktop;
+
+    // Footer label that draws its line by hand in segments: sensor names keep
+    // the small style of the control's own Font/ForeColor (white), while the
+    // temperature values render in TempFont - the footer font at double the
+    // size, bold, in cyan. A Label holds a single font and colour, so the
+    // mixed line cannot be expressed through Text alone; the fallback lines
+    // (no sensors, update stamp) stay plain Text drawn by the base class.
+    private sealed class FootLabel : Label
+    {
+        internal sealed class Seg
+        {
+            public readonly string Text;
+            public readonly bool Big;
+            public Seg(string text, bool big) { Text = text; Big = big; }
+        }
+
+        internal readonly List<Seg> Segs = new List<Seg>();
+        internal Font TempFont;    // assigned by the Overlay constructor
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);   // paints the background and plain Text (fallback lines)
+            if (Segs.Count == 0 || TempFont == null) return;
+
+            int x = 0;
+            foreach (Seg s in Segs)
+            {
+                Font f = s.Big ? TempFont : Font;
+                Color c = s.Big ? Color.Cyan : ForeColor;
+                Size sz = TextRenderer.MeasureText(s.Text, f, Size.Empty, TextFormatFlags.NoPadding);
+                TextRenderer.DrawText(e.Graphics, s.Text, f, new Point(x, Height - sz.Height), c,
+                                      TextFormatFlags.NoPadding);
+                x += sz.Width;
+            }
+        }
+    }
+
+    public Overlay()
+    {
+        // Normal resizable window: title bar, sizing borders, min/max buttons.
+        Text              = "GpuTempMon";
+        FormBorderStyle   = FormBorderStyle.Sizable;
+        StartPosition     = FormStartPosition.CenterScreen;
+        ShowInTaskbar     = true;
+        TopMost           = true;
+        BackColor         = Color.FromArgb(16, 16, 20);
+        ClientSize        = new Size(900, 500);
+        MinimumSize       = new Size(360, 220);
+        // Start maximised so the window fills the monitor - on the login
+        // screen as well as on the user's desktop.
+        WindowState       = FormWindowState.Maximized;
+
+        _head.AutoSize = true;
+        _head.ForeColor = Color.White;
+        _head.Font = new Font("Segoe UI", 22F, FontStyle.Regular);
+
+        _big.AutoSize = false;
+        _big.TextAlign = ContentAlignment.MiddleCenter;
+        _big.ForeColor = Color.White;
+        _big.Text = "--";
+
+        _foot.AutoSize = false;
+        _foot.ForeColor = Color.White;
+        float footPt = 18F;
+        _foot.Font     = new Font("Segoe UI", footPt, FontStyle.Regular);
+        // The footer temperatures render at double the footer font size, bold,
+        // in cyan (see FootLabel); the control is sized to fit that font.
+        _foot.TempFont = new Font("Segoe UI", footPt * 2F, FontStyle.Bold);
+        _foot.Height   = TextRenderer.MeasureText("0°C", _foot.TempFont, Size.Empty,
+                                                  TextFormatFlags.NoPadding).Height + 4;
+
+        // Large STOP button in the bottom-right corner: closes the window,
+        // which ends the app. The session-0 daemon then leaves it closed
+        // until the next boot (see Daemon.Run).
+        _stop.Text      = "STOP";
+        _stop.Font      = new Font("Segoe UI", 15F, FontStyle.Bold);
+        _stop.ForeColor = Color.White;
+        _stop.BackColor = Color.FromArgb(178, 34, 34);
+        _stop.FlatStyle = FlatStyle.Flat;
+        _stop.Size      = new Size(150, 70);
+        _stop.Anchor    = AnchorStyles.Bottom | AnchorStyles.Right;
+        _stop.Click += delegate { Close(); };
+
+        Controls.Add(_head);
+        Controls.Add(_big);
+        Controls.Add(_foot);
+        Controls.Add(_stop);
+        // Keep the STOP button above the full-width footer label so clicks on
+        // its lower half are not swallowed by the label.
+        _stop.BringToFront();
+
+        Load += OnLoad;
+        SizeChanged += (s, e) => DoLayout();   // re-fit the labels while resizing
+        KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Close(); };
+    }
+
+    private void OnLoad(object sender, EventArgs e)
+    {
+        DoLayout();
+        _desktopWatch = new System.Windows.Forms.Timer { Interval = 1500 };
+        _desktopWatch.Tick += CheckDesktop;
+        _desktopWatch.Start();
+        _worker = new Thread(Poll) { IsBackground = true };
+        _worker.Start();
+    }
+
+    // The window lives on whichever desktop its handle was created on. Note
+    // the desktop now, so CheckDesktop can tell when the active one moves.
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        // Never let a failure here abort form creation - just leave the name
+        // unknown so CheckDesktop adopts the active desktop instead.
+        try { _desktopName = Native.DesktopName(Native.GetThreadDesktop(Native.GetCurrentThreadId())); }
+        catch { _desktopName = null; }
+    }
+
+    // Windows moves the session between the "Default" desktop (the user's
+    // desktop) and "Winlogon" (the logon / lock screen), and a window lives
+    // on whichever desktop its handle was created on. So when the active
+    // desktop changes, close the window: Ui.Run re-creates it on the new
+    // desktop, which keeps it visible on the login screen and brings it back
+    // after the user signs in. Any other desktop is left alone.
+    private void CheckDesktop(object sender, EventArgs e)
+    {
+        string input = Native.InputDesktopName();
+        if (input == null) return;
+        if (!input.Equals("Default", StringComparison.OrdinalIgnoreCase)
+            && !input.Equals("Winlogon", StringComparison.OrdinalIgnoreCase)) return;
+        if (_desktopName == null) { _desktopName = input; return; }  // adopt, do not recreate
+        if (input.Equals(_desktopName, StringComparison.OrdinalIgnoreCase)) return;
+        SwitchDesktop = true;
+        Close();
+    }
+
+    private void Poll()
+    {
+        while (!_exiting)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            List<Gpu.Reading> d = Gpu.Read();
+            Feed.Publish(d);      // hand the snapshot to the LAN servers
+            Ai.Poll();            // refresh the Strata AI status from its engine log
+            try { BeginInvoke(new Action<List<Gpu.Reading>>(Render), d); } catch { }
+
+            // Refresh exactly every 5 seconds, regardless of how long the read took.
+            int remain = 5000 - (int)sw.ElapsedMilliseconds;
+            Thread.Sleep(remain > 0 ? remain : 0);
+        }
+    }
+
+    private void Render(List<Gpu.Reading> data)
+    {
+        // Stamp the refresh time into the title bar - visible proof the
+        // display is being updated (and how fresh the reading is).
+        Text = "GpuTempMon  ·  updated " + DateTime.Now.ToString("HH:mm:ss");
+
+        if (data == null || data.Count == 0)
+        {
+            _head.Text = "GPU temperature";
+            _big.Text  = "n/a";
+            _foot.Segs.Clear();
+            _foot.Text = "no temperature sensor available";
+            DoLayout();
+            return;
+        }
+
+        // Headline = GPU core temperature (what other monitoring tools report
+        // by default). Fall back to the hottest sensor when no core sensor
+        // exists, e.g. single-sensor NVIDIA readings. The LAN servers show the
+        // same headline (Gpu.PickMain), so all views agree.
+        Gpu.Reading main = Gpu.PickMain(data);
+
+        if (main == null)
+        {
+            _head.Text = "GPU temperature";
+            _big.Text  = "n/a";
+            _foot.Segs.Clear();
+            _foot.Text = data.Count + " GPU(s) reporting no temperature";
+            DoLayout();
+            return;
+        }
+
+        _head.Text = "GPU  ·  " + main.Name;
+        _big.Text  = main.TempC.Value + "°C";
+        _big.ForeColor = main.TempC.Value >= 85 ? Color.FromArgb(255, 90, 70)
+                        : main.TempC.Value >= 70 ? Color.FromArgb(255, 190, 80)
+                        : Color.FromArgb(120, 235, 150);
+
+        List<Gpu.Reading> others = data.Where(r => r != main && r.TempC.HasValue).ToList();
+        _foot.Segs.Clear();
+        for (int i = 0; i < others.Count; i++)
+        {
+            if (i > 0) _foot.Segs.Add(new FootLabel.Seg("   ", false));
+            _foot.Segs.Add(new FootLabel.Seg(Gpu.Short(others[i].Name) + " ", false));
+            _foot.Segs.Add(new FootLabel.Seg(others[i].TempC.Value + "°C", true));
+        }
+
+        // Strata AI status in the same segment style: grey activity name,
+        // large cyan rate, grey unit. While idle only "AI idle" is shown.
+        Ai.Status ai = Ai.Current;
+        if (ai != null && !string.IsNullOrEmpty(ai.Activity))
+        {
+            if (others.Count > 0) _foot.Segs.Add(new FootLabel.Seg("   ", false));
+            if (ai.Activity.Equals("idle", StringComparison.Ordinal))
+            {
+                _foot.Segs.Add(new FootLabel.Seg("AI idle", false));
+            }
+            else
+            {
+                string act = char.ToUpperInvariant(ai.Activity[0]) + ai.Activity.Substring(1);
+                _foot.Segs.Add(new FootLabel.Seg("AI " + act + " ", false));
+                if (ai.TokPerSecond.HasValue)
+                {
+                    _foot.Segs.Add(new FootLabel.Seg(ai.TokPerSecond.Value.ToString("0.0"), true));
+                    _foot.Segs.Add(new FootLabel.Seg(" tok/s", false));
+                }
+            }
+        }
+
+        _foot.Text = _foot.Segs.Count > 0 ? "" : "updated " + DateTime.Now.ToString("HH:mm:ss");
+        _foot.Invalidate();
+        DoLayout();
+    }
+
+    // Pick the largest font size that still fits the upper area, then lay out the labels.
+    private void DoLayout()
+    {
+        if (!IsHandleCreated) return;
+
+        int pad = Math.Max(14, ClientSize.Width / 70);
+        _head.Location = new Point(pad, pad);
+
+        _big.Location = new Point(0, _head.Bottom);
+        // Reserve the footer's height so the enlarged reading never collides
+        // with the (taller) footer line.
+        _big.Size     = new Size(ClientSize.Width, Math.Max(40, ClientSize.Height - _head.Bottom - _foot.Height - pad * 2));
+
+        _foot.Width    = ClientSize.Width - 2 * pad;
+        _foot.Location = new Point(pad, ClientSize.Height - pad - _foot.Height);
+
+        // Keep the STOP button pinned to the bottom-right corner.
+        _stop.Location = new Point(ClientSize.Width - _stop.Width - pad,
+                                   ClientSize.Height - _stop.Height - pad);
+
+        int maxW = (int)(_big.Width * 0.92);
+        int maxH = _big.Height;
+
+        float size = Math.Max(24F, _big.Height * 0.62F);
+        while (size > 24F)
+        {
+            Size s = Measure(_big.Text, size);
+            if (s.Width <= maxW && s.Height <= maxH) break;
+            size -= 2F;
+        }
+
+        // Replace the font only when the chosen size actually changed.
+        // Control.Font compares by value: assigning a Font equal to the one the
+        // label already has is a no-op, so the label keeps the old instance -
+        // and disposing that instance here would dispose the very font the
+        // label is still using. Graphics.DrawString then throws ArgumentException
+        // and WinForms paints the failed label as a red cross on white instead
+        // of the temperature. When the size does change the setter takes the new
+        // instance, so the replaced font is unreferenced and safe to dispose.
+        // On the very first call _big.Font is still Control.DefaultFont - a
+        // shared static font - and disposing it would break every later
+        // default-font query (which is what made WinForms' ThreadExceptionDialog
+        // die with an ArgumentException); the null check guards that case.
+        if (_bigFont == null || _bigFont.SizeInPoints != size)
+        {
+            Font old = _bigFont;
+            _bigFont = new Font("Segoe UI", size, FontStyle.Bold);
+            _big.Font = _bigFont;
+            if (old != null) old.Dispose();
+        }
+    }
+
+    private static Size Measure(string text, float pt)
+    {
+        using (var f = new Font("Segoe UI", pt, FontStyle.Bold))
+            return TextRenderer.MeasureText(text, f, Size.Empty, TextFormatFlags.NoPadding);
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        _exiting = true;
+        if (_desktopWatch != null) _desktopWatch.Stop();
+        base.OnFormClosed(e);
+    }
+}
+
+/* ================================ LAN SERVERS ================================ */
+
+// Latest sensor snapshot, published by the window's poll loop every 5 seconds.
+// The LAN servers serve whatever is in here, so remote clients always see the
+// same readings as the window.
+internal static class Feed
+{
+    // Immutable holder: one volatile reference write publishes data and its
+    // timestamp atomically (volatile fields may not be DateTime or long).
+    private sealed class Snapshot
+    {
+        public readonly List<Gpu.Reading> Data;
+        public readonly DateTime Updated;
+        public Snapshot(List<Gpu.Reading> data, DateTime updated) { Data = data; Updated = updated; }
+    }
+
+    private static volatile Snapshot _latest;
+
+    public static bool HasData { get { return _latest != null; } }
+    public static List<Gpu.Reading> Latest { get { return _latest != null ? _latest.Data : null; } }
+    public static DateTime Updated { get { return _latest != null ? _latest.Updated : new DateTime(); } }
+
+    public static void Publish(List<Gpu.Reading> data)
+    {
+        _latest = new Snapshot(data, DateTime.Now);
+    }
+}
+
+/* ---- Strata AI activity, shown next to the GPU temperature in the window
+   footer, on the web dashboard and as the "ai" field of the JSON API.
+
+   The Strata terminal interface gets its live activity ("reading the prompt",
+   "thinking", "answering", "writing a tool call", "done") and tok/s from the
+   engine's own log. This does the same: find the running engine in
+   %LOCALAPPDATA%\Strata\procs\*.json (role "engine" with a live pid -> its
+   profile name), then read the last "[strata] ..." line of that profile's
+   server log in %LOCALAPPDATA%\Strata\runtime. A progress line that stops
+   updating (over 20 s) counts as idle, so a generation that died mid-line is
+   never reported as active. ---- */
+internal static class Ai
+{
+    internal sealed class Status
+    {
+        public readonly string Activity;      // "", "idle", or the log's activity word
+        public readonly double? TokPerSecond; // generation rate while busy
+        public readonly int DoneTokens;       // tokens of the last finished generation
+        public readonly string Model;         // the engine's profile name
+        public readonly DateTime Updated;     // last log write
+
+        public Status(string activity, double? tokPerSecond, int doneTokens, string model, DateTime updated)
+        { Activity = activity; TokPerSecond = tokPerSecond; DoneTokens = doneTokens; Model = model; Updated = updated; }
+    }
+
+    private sealed class Engine
+    {
+        public readonly int Pid;
+        public readonly string Profile;
+        public readonly double WrittenAt;     // epoch seconds from the procs file
+        public Engine(int pid, string profile, double writtenAt) { Pid = pid; Profile = profile; WrittenAt = writtenAt; }
+    }
+
+    private static volatile Status _current;
+    public static Status Current { get { return _current; } }
+
+    private static readonly Regex ReRole    = new Regex("\"role\"\\s*:\\s*\"([a-z]+)\"", RegexOptions.Compiled);
+    private static readonly Regex RePid     = new Regex("\"pid\"\\s*:\\s*(\\d+)", RegexOptions.Compiled);
+    private static readonly Regex ReProfile = new Regex("\"profile\"\\s*:\\s*\"([^\"]*)\"", RegexOptions.Compiled);
+    private static readonly Regex ReWritten = new Regex("\"written_at\"\\s*:\\s*([0-9.eE+-]+)", RegexOptions.Compiled);
+
+    private static readonly Regex ReProgress = new Regex(
+        @"^\[strata\]\s+(reading the prompt|thinking|answering|writing a tool call)\s*:.*", RegexOptions.Compiled);
+    private static readonly Regex ReRate = new Regex(@"([0-9]+(?:\.[0-9]+)?)\s*tok/s", RegexOptions.Compiled);
+    private static readonly Regex ReDone = new Regex(@"^\[strata\]\s+done:\s*(\d+)\s*tokens", RegexOptions.Compiled);
+
+    private static readonly object Sync = new object();
+
+    // Called from the window's poll loop every 5 seconds.
+    public static void Poll()
+    {
+        lock (Sync)
+        {
+            try { _current = Read(); }
+            catch { }
+        }
+    }
+
+    private static Status Read()
+    {
+        Engine eng = FindEngine();
+        if (eng == null) return new Status("", null, 0, "", DateTime.MinValue);
+
+        string line;
+        DateTime written;
+        if (!TryLastLine(eng.Profile, out line, out written))
+            return new Status("", null, 0, eng.Profile, DateTime.MinValue);
+
+        Match m = ReProgress.Match(line);
+        if (m.Success)
+        {
+            double rate = 0;
+            Match r = ReRate.Match(line);
+            if (r.Success) rate = double.Parse(r.Groups[1].Value, CultureInfo.InvariantCulture);
+            // A progress line that stopped updating means the generation died
+            // without writing its "done" line - show idle, not a frozen state.
+            if ((DateTime.Now - written).TotalSeconds > 20)
+                return new Status("idle", null, 0, eng.Profile, written);
+            return new Status(m.Groups[1].Value, rate, 0, eng.Profile, written);
+        }
+
+        Match done = ReDone.Match(line);
+        if (done.Success)
+            return new Status("idle", null, int.Parse(done.Groups[1].Value, CultureInfo.InvariantCulture),
+                              eng.Profile, written);
+
+        return new Status("", null, 0, eng.Profile, written);
+    }
+
+    // The engine with a live pid; the newest written_at among several.
+    private static Engine FindEngine()
+    {
+        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                  "Strata", "procs");
+        if (!Directory.Exists(dir)) return null;
+
+        Engine best = null;
+        foreach (string file in Directory.GetFiles(dir, "*.json"))
+        {
+            string text;
+            try { text = File.ReadAllText(file); } catch { continue; }
+
+            Match role = ReRole.Match(text);
+            if (role == Match.Empty || role.Groups[1].Value != "engine") continue;
+            Match pid = RePid.Match(text);
+            if (pid == Match.Empty) continue;
+
+            int p;
+            if (!int.TryParse(pid.Groups[1].Value, out p)) continue;
+            try { Process.GetProcessById(p); } catch { continue; }   // engine process gone
+
+            string profile = "";
+            Match prof = ReProfile.Match(text);
+            if (prof != Match.Empty) profile = prof.Groups[1].Value;
+
+            double writtenAt = 0;
+            Match wr = ReWritten.Match(text);
+            if (wr != Match.Empty)
+                double.TryParse(wr.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out writtenAt);
+
+            if (best == null || writtenAt > best.WrittenAt) best = new Engine(p, profile, writtenAt);
+        }
+        return best;
+    }
+
+    // The last "[strata]" line of the profile's server log plus the log's last
+    // write time (staleness check). Shared read access, so the engine keeps writing.
+    private static bool TryLastLine(string profile, out string line, out DateTime written)
+    {
+        line = null;
+        written = DateTime.MinValue;
+        if (profile.Length == 0) return false;
+
+        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                   "Strata", "runtime", profile + ".server.log");
+        if (!File.Exists(path)) return false;
+
+        try
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                fs.Seek(fs.Length > 65536 ? fs.Length - 65536 : 0, SeekOrigin.Begin);
+                using (StreamReader sr = new StreamReader(fs))
+                {
+                    string result = null;
+                    string l;
+                    while ((l = sr.ReadLine()) != null)
+                        if (l.StartsWith("[strata]", StringComparison.Ordinal)) result = l;
+                    if (result == null) return false;
+                    line = result;
+                    written = File.GetLastWriteTime(path);
+                    return true;
+                }
+            }
+        }
+        catch { return false; }
+    }
+}
+
+/* ---- Two tiny servers make the readings available to other PCs on the LAN.
+   Both are built on TcpListener: no extra assembly references (the legacy bare-csc
+   build keeps working) and no HTTP.sys URL reservations. They run inside the
+   window process - closing the window closes the servers.
+
+   HTTP  (default port 8597)   GET /           auto-refreshing web dashboard
+                               GET /api/temp   JSON with every sensor reading
+   TCP   (default port 8598)   JSON lines: a snapshot on connect and every 5 s;
+                               send any line to request one immediately,
+                               "quit" to disconnect.
+
+   --port N moves both (http N, tcp N+1); --no-server disables them. ---- */
+internal static class Server
+{
+    public const int DefaultPort = 8597;      // the TCP server listens on DefaultPort + 1
+
+    private static int _httpPort;
+    private static int _tcpPort;
+
+    public static void Start(int port)
+    {
+        _httpPort = port;
+        _tcpPort  = port + 1;
+
+        Thread http = new Thread(HttpLoop) { IsBackground = true };
+        Thread tcp  = new Thread(TcpLoop)  { IsBackground = true };
+        http.Start();
+        tcp.Start();
+    }
+
+    /* ------------------------------- HTTP ------------------------------- */
+
+    private static void HttpLoop()
+    {
+        TcpListener listener;
+        try
+        {
+            listener = new TcpListener(IPAddress.Any, _httpPort);
+            listener.Start();
+            Daemon.Log("http server listening on port " + _httpPort + " (" + LocalIPv4() + ")");
+        }
+        catch (Exception ex)
+        {
+            Daemon.Log("http server not started on port " + _httpPort + ": " + ex.Message);
+            return;
+        }
+
+        while (true)
+        {
+            TcpClient client;
+            try { client = listener.AcceptTcpClient(); }
+            catch { Thread.Sleep(1000); continue; }
+
+            Thread t = new Thread(delegate(object o) { HandleHttp((TcpClient)o); }) { IsBackground = true };
+            t.Start(client);
+        }
+    }
+
+    private static void HandleHttp(TcpClient client)
+    {
+        try
+        {
+            client.ReceiveTimeout = 15000;
+            client.SendTimeout    = 15000;
+
+            using (NetworkStream ns = client.GetStream())
+            using (StreamReader rd = new StreamReader(ns, Encoding.ASCII))
+            {
+                string line = rd.ReadLine();
+                if (line == null) return;
+
+                // Drain the request headers; none of them are needed.
+                for (int i = 0; i < 64; i++)
+                {
+                    string h = rd.ReadLine();
+                    if (h == null || h.Length == 0) break;
+                }
+
+                string method = "", path = "";
+                int sp1 = line.IndexOf(' ');
+                if (sp1 > 0)
+                {
+                    method = line.Substring(0, sp1);
+                    int sp2 = line.IndexOf(' ', sp1 + 1);
+                    path = sp2 > sp1 ? line.Substring(sp1 + 1, sp2 - sp1 - 1) : line.Substring(sp1 + 1);
+                }
+
+                if (!string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase))
+                {
+                    Send(ns, 404, "Not Found", "text/plain", "404 Not Found");
+                }
+                else if (path == "/" || path == "/index.html")
+                {
+                    Send(ns, 200, "OK", "text/html; charset=utf-8", Html());
+                }
+                else if (path == "/api/temp" || path == "/api")
+                {
+                    Send(ns, 200, "OK", "application/json; charset=utf-8", Json());
+                }
+                else
+                {
+                    Send(ns, 404, "Not Found", "text/plain", "404 Not Found");
+                }
+            }
+        }
+        catch { }
+        finally { try { client.Close(); } catch { } }
+    }
+
+    private static void Send(NetworkStream ns, int code, string status, string contentType, string body)
+    {
+        byte[] b = Encoding.UTF8.GetBytes(body);
+        StringBuilder head = new StringBuilder();
+        head.Append("HTTP/1.1 ").Append(code).Append(' ').Append(status).Append("\r\n");
+        head.Append("Content-Type: ").Append(contentType).Append("\r\n");
+        head.Append("Content-Length: ").Append(b.Length).Append("\r\n");
+        head.Append("Cache-Control: no-store\r\n");
+        head.Append("Connection: close\r\n\r\n");
+        byte[] h = Encoding.ASCII.GetBytes(head.ToString());
+        ns.Write(h, 0, h.Length);
+        ns.Write(b, 0, b.Length);
+        ns.Flush();
+    }
+
+    /* ------------------------------- TCP ------------------------------- */
+
+    // Per-connection state shared between the reader thread (sets Request/Quit)
+    // and the writer loop (clears Request, honours Quit).
+    private sealed class TcpSession
+    {
+        public volatile bool Request;
+        public volatile bool Quit;
+    }
+
+    private static void TcpLoop()
+    {
+        TcpListener listener;
+        try
+        {
+            listener = new TcpListener(IPAddress.Any, _tcpPort);
+            listener.Start();
+            Daemon.Log("tcp server listening on port " + _tcpPort + " (" + LocalIPv4() + ")");
+        }
+        catch (Exception ex)
+        {
+            Daemon.Log("tcp server not started on port " + _tcpPort + ": " + ex.Message);
+            return;
+        }
+
+        while (true)
+        {
+            TcpClient client;
+            try { client = listener.AcceptTcpClient(); }
+            catch { Thread.Sleep(1000); continue; }
+
+            Thread t = new Thread(delegate(object o) { HandleTcp((TcpClient)o); }) { IsBackground = true };
+            t.Start(client);
+        }
+    }
+
+    private static void HandleTcp(TcpClient client)
+    {
+        TcpSession session = new TcpSession();
+        try
+        {
+            using (NetworkStream ns = client.GetStream())
+            using (StreamReader rd = new StreamReader(ns, Encoding.ASCII))
+            using (StreamWriter wr = new StreamWriter(ns, new UTF8Encoding(false)))
+            {
+                Thread reader = new Thread(delegate() { TcpReadLoop(rd, session); }) { IsBackground = true };
+                reader.Start();
+
+                // Snapshot on connect, then every 5 s, and immediately whenever
+                // the client sends a line (poll semantics).
+                DateTime next = DateTime.Now;
+                while (!session.Quit)
+                {
+                    if (session.Request)
+                    {
+                        session.Request = false;
+                        wr.WriteLine(Json());
+                        wr.Flush();
+                    }
+                    if (DateTime.Now >= next)
+                    {
+                        wr.WriteLine(Json());
+                        wr.Flush();
+                        next = DateTime.Now.AddSeconds(5);
+                    }
+                    Thread.Sleep(200);
+                }
+            }
+        }
+        catch { }
+        finally { try { client.Close(); } catch { } }
+    }
+
+    private static void TcpReadLoop(StreamReader rd, TcpSession session)
+    {
+        try
+        {
+            while (!session.Quit)
+            {
+                string line = rd.ReadLine();
+                if (line == null) { session.Quit = true; break; }
+
+                string t = line.Trim();
+                if (t.Length == 0) continue;
+                if (t.Equals("quit", StringComparison.OrdinalIgnoreCase)
+                    || t.Equals("bye", StringComparison.OrdinalIgnoreCase)
+                    || t.Equals("q", StringComparison.OrdinalIgnoreCase))
+                { session.Quit = true; break; }
+
+                session.Request = true;   // any other line: send a reading now
+            }
+        }
+        catch { session.Quit = true; }
+    }
+
+    /* ----------------------------- payloads ----------------------------- */
+
+    // JSON snapshot: host, timestamp, the headline sensor, every reading and
+    // the Strata AI status.
+    private static string Json()
+    {
+        List<Gpu.Reading> d = Feed.Latest;
+        Gpu.Reading main = Gpu.PickMain(d);
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\"host\":").Append(Js(Environment.MachineName));
+        sb.Append(",\"updated\":").Append(Js(Feed.HasData ? Feed.Updated.ToString("s") : ""));
+        sb.Append(",\"main\":");
+        if (main == null) sb.Append("null");
+        else
+        {
+            sb.Append("{\"name\":").Append(Js(main.Name));
+            sb.Append(",\"tempC\":").Append(main.TempC.Value);
+            sb.Append('}');
+        }
+        sb.Append(",\"sensors\":[");
+        if (d != null)
+        {
+            for (int i = 0; i < d.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append("{\"name\":").Append(Js(d[i].Name)).Append(",\"tempC\":");
+                if (d[i].TempC.HasValue) sb.Append(d[i].TempC.Value);
+                else sb.Append("null");
+                sb.Append('}');
+            }
+        }
+        sb.Append("]");
+        sb.Append(",\"ai\":").Append(AiJson());
+        sb.Append("}");
+        return sb.ToString();
+    }
+
+    // Strata AI status: activity, generation rate, last finished token count,
+    // model profile and freshness. An empty activity means no engine was found.
+    private static string AiJson()
+    {
+        Ai.Status ai = Ai.Current;
+        if (ai == null) ai = new Ai.Status("", null, 0, "", DateTime.MinValue);
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\"activity\":").Append(Js(ai.Activity));
+        sb.Append(",\"tokPerSecond\":");
+        if (ai.TokPerSecond.HasValue) sb.Append(ai.TokPerSecond.Value.ToString("0.0", CultureInfo.InvariantCulture));
+        else sb.Append("null");
+        sb.Append(",\"doneTokens\":").Append(ai.DoneTokens);
+        sb.Append(",\"model\":").Append(Js(ai.Model));
+        sb.Append(",\"updated\":").Append(Js(ai.Updated.ToString("s")));
+        sb.Append('}');
+        return sb.ToString();
+    }
+
+    // Minimal JSON string escaping: quotes, backslash and control characters.
+    private static string Js(string s)
+    {
+        if (s == null) return "\"\"";
+        StringBuilder sb = new StringBuilder("\"");
+        foreach (char c in s)
+        {
+            if (c == '"' || c == '\\') sb.Append('\\').Append(c);
+            else if (c < 32) sb.Append('\\').Append('u').Append(((int)c).ToString("x4"));
+            else sb.Append(c);
+        }
+        sb.Append('"');
+        return sb.ToString();
+    }
+
+    // The web dashboard: the same headline logic and colours as the window, all
+    // sensor readings in the footer, and a 5 s auto-refresh (no JavaScript).
+    private static string Html()
+    {
+        List<Gpu.Reading> d = Feed.Latest;
+        Gpu.Reading main = Gpu.PickMain(d);
+
+        string head, big, bigStyle, foot;
+        if (!Feed.HasData)
+        {
+            head = "GPU temperature";
+            big = "waiting for first reading";
+            bigStyle = "font-size:8vh;color:#aaafbb";
+            foot = "GpuTempMon has not read a sensor yet";
+        }
+        else if (main == null)
+        {
+            head = "GPU temperature";
+            big = "n/a";
+            bigStyle = "font-size:8vh;color:#aaafbb";
+            foot = d.Count + " GPU(s) reporting no temperature";
+        }
+        else
+        {
+            head = "GPU  ·  " + Esc(main.Name);
+            big = main.TempC.Value + "°C";
+            bigStyle = "font-size:22vh;color:"
+                + (main.TempC.Value >= 85 ? "#ff5a46"
+                : main.TempC.Value >= 70 ? "#ffbe50" : "#78eb96");
+
+            List<Gpu.Reading> others = new List<Gpu.Reading>();
+            foreach (Gpu.Reading r in d)
+                if (r != main && r.TempC.HasValue) others.Add(r);
+
+            StringBuilder f = new StringBuilder();
+            for (int i = 0; i < others.Count; i++)
+            {
+                if (i > 0) f.Append("&nbsp;&nbsp;&nbsp;");
+                f.Append("<span class=\"s\">").Append(Esc(Gpu.Short(others[i].Name)))
+                 .Append(" <b>").Append(others[i].TempC.Value).Append("&deg;C</b></span>");
+            }
+            foot = f.ToString();
+        }
+
+        // Strata AI status line, the same information as the window footer.
+        Ai.Status ai = Ai.Current;
+        if (ai != null && !string.IsNullOrEmpty(ai.Activity))
+        {
+            StringBuilder a = new StringBuilder("&nbsp;&nbsp;&nbsp;<span class=\"ai\">AI ");
+            if (ai.Activity.Equals("idle", StringComparison.Ordinal))
+            {
+                a.Append("idle");
+            }
+            else
+            {
+                a.Append(Esc(char.ToUpperInvariant(ai.Activity[0]) + ai.Activity.Substring(1)));
+                if (ai.TokPerSecond.HasValue)
+                    a.Append(" <b>").Append(ai.TokPerSecond.Value.ToString("0.0", CultureInfo.InvariantCulture))
+                     .Append(" tok/s</b>");
+            }
+            a.Append("</span>");
+            foot += a.ToString();
+        }
+
+        StringBuilder html = new StringBuilder();
+        html.Append("<!DOCTYPE html>\n<html>\n<head>\n");
+        html.Append("<meta charset=\"utf-8\">\n");
+        html.Append("<meta http-equiv=\"refresh\" content=\"5\">\n");
+        html.Append("<title>GpuTempMon</title>\n");
+        html.Append("<style>\n");
+        html.Append("body{margin:0;height:100vh;display:flex;flex-direction:column;");
+        html.Append("background:#101014;color:#fff;font-family:'Segoe UI',Arial,sans-serif;}\n");
+        html.Append("header{color:#fff;font-size:30px;padding:16px 20px 0 20px;}\n");
+        html.Append("main{flex:1;display:flex;align-items:center;justify-content:center;text-align:center;}\n");
+        html.Append("footer{color:#fff;font-size:26px;padding:0 20px 14px 20px;}\n");
+        html.Append("footer b{color:#0ff;}\n");
+        html.Append(".meta{float:right;color:#787d87;font-size:13px;}\n");
+        html.Append(".meta a{color:#787d87;}\n");
+        html.Append("</style>\n</head>\n<body>\n");
+        html.Append("<header>").Append(head).Append("</header>\n");
+        html.Append("<main><div style=\"").Append(bigStyle).Append(";font-weight:700;line-height:1;\">")
+            .Append(big).Append("</div></main>\n");
+        html.Append("<footer>").Append(foot);
+        html.Append("<span class=\"meta\">").Append(Esc(Environment.MachineName));
+        if (Feed.HasData) html.Append(" · updated ").Append(Feed.Updated.ToString("HH:mm:ss"));
+        html.Append(" · <a href=\"/api/temp\">JSON</a></span>\n");
+        html.Append("</footer>\n</body>\n</html>");
+        return html.ToString();
+    }
+
+    // Minimal HTML escaping for sensor names.
+    private static string Esc(string s)
+    {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder();
+        foreach (char c in s)
+        {
+            switch (c)
+            {
+                case '<':  sb.Append("&lt;");   break;
+                case '>':  sb.Append("&gt;");   break;
+                case '&':  sb.Append("&amp;");  break;
+                case '"':  sb.Append("&quot;"); break;
+                default:   sb.Append(c);        break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    // Best IPv4 of this machine for the log line: prefer an UP adapter that
+    // has a default gateway (the real LAN adapter) over VirtualBox/host-only
+    // adapters, then any non-loopback, non-APIPA address.
+    private static string LocalIPv4()
+    {
+        try
+        {
+            string fallback = null;
+            foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                IPInterfaceProperties props = ni.GetIPProperties();
+                foreach (UnicastIPAddressInformation u in props.UnicastAddresses)
+                {
+                    IPAddress a = u.Address;
+                    if (a.AddressFamily != AddressFamily.InterNetwork || a.Equals(IPAddress.Loopback)) continue;
+                    bool apiPA = a.ToString().StartsWith("169.254.", StringComparison.Ordinal);
+                    if (!apiPA && props.GatewayAddresses.Count > 0) return a.ToString();
+                    if (!apiPA && fallback == null) fallback = a.ToString();
+                }
+            }
+            if (fallback != null) return fallback;
+        }
+        catch { }
+        return "?";
+    }
+}
+
+/* ============================ TEMPERATURE READERS ============================ */
+
+internal static class Gpu
+{
+    public sealed class Reading
+    {
+        public readonly string Name;
+        public readonly int? TempC;
+        public Reading(string name, int? t) { Name = name; TempC = t; }
+    }
+
+    // NVML is free to attempt (fails instantly if nvml.dll is absent), so it stays first
+    // to keep NVIDIA machines fast. AMD falls through to LHM, then ADL2.
+    public static List<Reading> Read()
+    {
+        return Nvml.Read() ?? Lhm.Read() ?? AmdAdl2.Read() ?? NvSmi.Read() ?? Wmi.Read();
+    }
+
+    // The headline sensor: the GPU "Core" temperature (what other monitoring
+    // tools report by default), or - when no core sensor exists, e.g. on
+    // single-sensor NVIDIA readings - the hottest sensor. Shared by the window
+    // and the LAN servers so all views agree. Null when no reading carries a
+    // temperature.
+    public static Reading PickMain(List<Reading> data)
+    {
+        if (data == null) return null;
+        Reading hottest = null, core = null;
+        foreach (Reading r in data)
+        {
+            if (!r.TempC.HasValue) continue;
+            if (hottest == null || r.TempC.Value > hottest.TempC) hottest = r;
+            if (core == null && r.Name.IndexOf("Core", StringComparison.OrdinalIgnoreCase) >= 0) core = r;
+        }
+        return core ?? hottest;
+    }
+
+    // "AMD Radeon RX 9070 XT - GPU Memory" -> "GPU Memory" for compact display.
+    public static string Short(string name)
+    {
+        int i = name.LastIndexOf(" - ", StringComparison.Ordinal);
+        return i >= 0 ? name.Substring(i + 3) : name;
+    }
+}
+
+// NVIDIA via NVML.
+internal static class Nvml
+{
+    const int NVML_TEMPERATURE_GPU = 0;
+    private static bool _loaded;
+
+    [DllImport("nvml.dll")] private static extern int nvmlInit_v2();
+    [DllImport("nvml.dll")] private static extern int nvmlShutdown();
+    [DllImport("nvml.dll")] private static extern int nvmlDeviceGetCount_v2(ref int count);
+    [DllImport("nvml.dll")] private static extern int nvmlDeviceGetHandleByIndex_v2(int index, out IntPtr handle);
+    [DllImport("nvml.dll")] private static extern int nvmlDeviceGetName(IntPtr h, StringBuilder name, int length);
+    [DllImport("nvml.dll")] private static extern int nvmlDeviceGetTemperature(IntPtr h, int sensor, ref int temp);
+
+    public static List<Gpu.Reading> Read()
+    {
+        if (!_loaded && !TryLoad()) return null;
+
+        if (nvmlInit_v2() != 0) return null;
+        try
+        {
+            int count = 0;
+            if (nvmlDeviceGetCount_v2(ref count) != 0 || count <= 0) return null;
+
+            var list = new List<Gpu.Reading>();
+            for (int i = 0; i < count; i++)
+            {
+                IntPtr h;
+                if (nvmlDeviceGetHandleByIndex_v2(i, out h) != 0) continue;
+
+                var sb = new StringBuilder(64);
+                string name = nvmlDeviceGetName(h, sb, sb.Capacity) == 0 ? sb.ToString() : "GPU " + i;
+
+                int t = -1000;
+                if (nvmlDeviceGetTemperature(h, NVML_TEMPERATURE_GPU, ref t) == 0 && t >= 0)
+                    list.Add(new Gpu.Reading(name, t));
+            }
+            return list.Count > 0 ? list : null;
+        }
+        finally { nvmlShutdown(); }
+    }
+
+    private static bool TryLoad()
+    {
+        if (Native.LoadLibrary("nvml.dll") != IntPtr.Zero) { _loaded = true; return true; }
+
+        string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        foreach (string p in new[]
+        {
+            Path.Combine(pf, @"NVIDIA Corporation\NVSMI\nvml.dll"),
+            Path.Combine(pf, @"NVIDIA Corporation\NvContainer\nvml.dll"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "nvml.dll"),
+        })
+        {
+            if (File.Exists(p) && Native.LoadLibrary(p) != IntPtr.Zero) { _loaded = true; return true; }
+        }
+        return false;
+    }
+}
+
+/* ---- PRIMARY for Radeon: LibreHardwareMonitor (ADLX). Loaded by reflection so the
+   app still runs without the DLL present. Put LibreHardwareMonitorLib.dll next to the exe. ---- */
+/* ---- PRIMARY for Radeon: LibreHardwareMonitor (ADLX). C# 5 compatible - no '?.' ---- */
+internal static class Lhm
+{
+    private static object _computer;
+    private static string _error;
+
+    public static string LastError { get { return _error; } }
+
+    private static System.Reflection.PropertyInfo PI(object o, string name)
+    {
+        if (o == null) return null;
+        return o.GetType().GetProperty(name);
+    }
+
+    private static object PV(object o, string name)
+    {
+        System.Reflection.PropertyInfo pi = PI(o, name);
+        if (pi == null) return null;
+        return pi.GetValue(o, null);
+    }
+
+    private static void SetFlag(object computer, string prop, bool value)
+    {
+        System.Reflection.PropertyInfo pi = PI(computer, prop);
+        if (pi != null && pi.CanWrite) pi.SetValue(computer, value, null);
+    }
+
+    // LHM renamed these flags in 0.9.6 (IsCpu -> IsCpuEnabled, IsRAM ->
+    // IsMemoryEnabled, IsGpu -> IsGpuEnabled, ...) and added IsPsu /
+    // IsPowerMonitor. Try every spelling so this reader works against
+    // either library generation.
+    private static void SetFlagAny(object computer, bool value, params string[] names)
+    {
+        foreach (string name in names) SetFlag(computer, name, value);
+    }
+
+    public static List<Gpu.Reading> Read()
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(typeof(Program).Assembly.Location) ?? ".";
+            string dll = Path.Combine(dir, "LibreHardwareMonitorLib.dll");
+            if (!File.Exists(dll)) { _error = "missing: " + dll; return null; }
+
+            if (_computer == null)
+            {
+                System.Reflection.Assembly asm = System.Reflection.Assembly.LoadFrom(dll);
+                Type t = asm.GetType("LibreHardwareMonitor.Hardware.Computer");
+                if (t == null) { _error = "type Computer not found"; return null; }
+
+                _computer = Activator.CreateInstance(t);
+                SetFlagAny(_computer, false, "IsCpuEnabled",         "IsCpu");
+                SetFlagAny(_computer, false, "IsMotherboardEnabled", "IsMotherboard");
+                SetFlagAny(_computer, false, "IsMemoryEnabled",      "IsRAM");
+                SetFlagAny(_computer, false, "IsStorageEnabled",     "IsStorage");
+                SetFlagAny(_computer, false, "IsNetworkEnabled",     "IsNetwork");
+                SetFlagAny(_computer, false, "IsControllerEnabled",  "IsController");
+                SetFlagAny(_computer, false, "IsBatteryEnabled",     "IsBattery");
+                SetFlagAny(_computer, false, "IsPsuEnabled",         "IsPsu");
+                SetFlagAny(_computer, false, "IsPowerMonitorEnabled","IsPowerMonitor");
+                SetFlagAny(_computer, true,  "IsGpuEnabled",         "IsGpu");
+
+                System.Reflection.MethodInfo open = t.GetMethod("Open");
+                if (open != null) open.Invoke(_computer, null);
+            }
+
+            // LHM caches sensor values; they only refresh when the hardware
+            // is updated. Without this, every read returns the values captured
+            // when Open() ran, so the display freezes.
+            foreach (object hwNow in (System.Collections.IEnumerable)PV(_computer, "Hardware"))
+            {
+                System.Reflection.MethodInfo up =
+                    hwNow.GetType().GetMethod("Update",
+                        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance,
+                        null, new System.Type[0], null);
+                if (up != null) up.Invoke(hwNow, null);
+            }
+
+            var list = new List<Gpu.Reading>();
+            object hardware = PV(_computer, "Hardware");
+            if (hardware == null) { _error = "Hardware collection unavailable"; return null; }
+
+            foreach (object hw in (System.Collections.IEnumerable)hardware)
+            {
+                object hv = PV(hw, "HardwareType");
+                string htypeName = (hv == null) ? "" : hv.ToString();
+                if (!htypeName.StartsWith("Gpu", StringComparison.OrdinalIgnoreCase)) continue;
+
+                object nameObj = PV(hw, "Name");
+                string hwName = (nameObj as string) ?? htypeName;
+
+                object sensors = PV(hw, "Sensors");
+                if (sensors == null) continue;
+
+                foreach (object sensor in (System.Collections.IEnumerable)sensors)
+                {
+                    object sv = PV(sensor, "SensorType");
+                    if (sv == null || sv.ToString() != "Temperature") continue;
+
+                    object valObj = PV(sensor, "Value");
+                    if (!(valObj is float)) continue;      // null or non-float -> skip
+                    float val = (float)valObj;
+                    if (val < -200F || val > 200F) continue;
+
+                    object nameSensor = PV(sensor, "Name");
+                    string sName = (nameSensor as string) ?? "Temp";
+                    list.Add(new Gpu.Reading(hwName + " - " + sName, (int)Math.Round(val)));
+                }
+            }
+
+            if (list.Count == 0) _error = "LHM opened but reported no GPU temperature sensor";
+            return (list.Count > 0) ? list : null;
+        }
+        catch (Exception ex)
+        {
+            _error = ex.GetBaseException().Message;
+            return null;
+        }
+    }
+}
+
+/* ---- FALLBACK for Radeon: AMD Display Library v2 (atiadlxx.dll). Ships with
+   Adrenalin, lives in System32, so this path needs no extra files at all. ---- */
+internal static class AmdAdl2
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CounterInfo
+    {
+        public int iValue;
+        public int iMinValue;
+        public int iMaxValue;
+        public int iMinMeasured;
+        public int iMaxMeasured;
+        public int iAvg;
+        public int iStopBit;
+        public int iLatency;
+    }
+
+    [DllImport("atiadlxx.dll", EntryPoint = "ADL2_Initialize")]
+    private static extern int AdlInitialize();
+
+    [DllImport("atiadlxx.dll", EntryPoint = "ADL2_Main_SensorInfoInitialize")]
+    private static extern int MainSensorInitialize(int adapterIndex);
+
+    [DllImport("atiadlxx.dll", EntryPoint = "ADL2_Main_SensorInfoGet")]
+    private static extern int MainSensorGet(int adapterIndex, int sensorType, int sensorIndex, ref CounterInfo info);
+
+    // Candidate main-sensor indices that can hold an ASIC/board temperature. Return
+    // conventions vary between ADL2 builds, so we probe rather than trust one constant.
+    // Run  GpuTempMon.exe --diag  to see which index yields a real reading, then trim this.
+    private static readonly int[] TempIndices = new[] { 3, 4, 5, 6 };
+
+    public static List<Gpu.Reading> Read()
+    {
+        try
+        {
+            if (Native.LoadLibrary("atiadlxx.dll") == IntPtr.Zero) return null;
+            try { AdlInitialize(); } catch { }
+
+            const int adapter = 0;
+            MainSensorInitialize(adapter);
+
+            for (int n = 0; n < TempIndices.Length; n++)
+            {
+                var ci = new CounterInfo();
+                if (MainSensorGet(adapter, TempIndices[n], 0, ref ci) != 0) continue;
+
+                int t = ci.iValue;
+                if (t > 0 && t <= 120)
+                    return new List<Gpu.Reading> { new Gpu.Reading("GPU (ADL2)", t) };
+            }
+            return null;
+        }
+        catch { return null; }
+    }
+
+    // Diagnostic helper: returns every plausible reading across the probed indices.
+    public static List<Gpu.Reading> ProbeAll()
+    {
+        var list = new List<Gpu.Reading>();
+        try
+        {
+            if (Native.LoadLibrary("atiadlxx.dll") == IntPtr.Zero) return list;
+            try { AdlInitialize(); } catch { }
+
+            for (int a = 0; a < 2; a++)
+            {
+                MainSensorInitialize(a);
+                for (int idx = 0; idx < 16; idx++)
+                {
+                    var ci = new CounterInfo();
+                    if (MainSensorGet(a, idx, 0, ref ci) != 0) continue;
+                    list.Add(new Gpu.Reading("adapter " + a + " sensor " + idx + " = " + ci.iValue, ci.iValue));
+                }
+            }
+        }
+        catch { }
+        return list;
+    }
+}
+
+// NVIDIA CLI fallback.
+internal static class NvSmi
+{
+    public static List<Gpu.Reading> Read()
+    {
+        try
+        {
+            string exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "nvidia-smi.exe");
+            if (!File.Exists(exe)) return null;
+
+            var psi = new ProcessStartInfo(exe,
+                "--query-gpu=name,temperature.gpu --format=csv,noheader,nounits")
+            { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
+
+            using (var p = Process.Start(psi))
+            {
+                string output = p.StandardOutput.ReadToEnd();
+                p.WaitForExit(3000);
+
+                var list = new List<Gpu.Reading>();
+                foreach (string line in output.Split('\n'))
+                {
+                    string[] parts = line.Trim().Split(',');
+                    if (parts.Length < 2) continue;
+                    int t;
+                    if (int.TryParse(parts[1].Trim(), out t)) list.Add(new Gpu.Reading(parts[0].Trim(), t));
+                }
+                return list.Count > 0 ? list : null;
+            }
+        }
+        catch { return null; }
+    }
+}
+
+// Last resort.
+internal static class Wmi
+{
+    public static List<Gpu.Reading> Read()
+    {
+        try
+        {
+            var list = new List<Gpu.Reading>();
+
+            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                       "SELECT Name, CurrentReading FROM Win32_TemperatureProbe"))
+            using (ManagementObjectCollection coll = searcher.Get())
+            {
+                foreach (ManagementObject o in coll)
+                {
+                    object raw = o["CurrentReading"];
+                    if (raw == null) continue;
+
+                    double v = Convert.ToDouble(raw, System.Globalization.CultureInfo.InvariantCulture);
+
+                    // Implementations vary: some report Kelvin, some tenths-of-Kelvin.
+                    // Pick whichever interpretation lands in a sane Celsius range.
+                    double asTenths = (v / 10.0) - 273.15;
+                    double asKelvin = v - 273.15;
+
+                    double celsius;
+                    if (asTenths >= -100.0 && asTenths <= 200.0)      celsius = asTenths;
+                    else if (asKelvin >= -100.0 && asKelvin <= 200.0) celsius = asKelvin;
+                    else continue;
+
+                    object nameObj = o["Name"];
+                    string name = (nameObj as string) ?? "Probe";
+
+                    list.Add(new Gpu.Reading(name, (int)Math.Round(celsius)));
+                }
+            }
+
+            return (list.Count > 0) ? list : null;
+        }
+        catch { return null; }
+    }
+}
+/* ================================== NATIVE ================================== */
+
+internal static class Native
+{
+    public const int  TOKEN_ASSIGN_PRIMARY          = 0x0001;
+    public const int  TOKEN_DUPLICATE               = 0x0002;
+    public const int  TOKEN_QUERY                   = 0x0008;
+    public const int  PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    public const int  SecurityImpersonation         = 2;
+    public const int  TokenPrimary                  = 1;
+
+    private const uint DESKTOP_READOBJECTS     = 0x0001;
+    private const uint DESKTOP_CREATEWINDOW    = 0x0002;
+    private const uint DESKTOP_CREATEMENU      = 0x0004;
+    private const uint DESKTOP_WRITEOBJECTS    = 0x0080;
+    private const uint DESKTOP_SWITCHDESKTOP   = 0x0100;
+    private const int  UOI_NAME                = 2;
+
+    public static bool ConsoleAvailable { get; private set; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFO
+    {
+        public int cb;
+        public IntPtr lpReserved;
+        public string lpDesktop;
+        public IntPtr lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput, hStdOutput, hStdError;
+    }
+
+    public struct PROCESS_INFORMATION
+    {
+        public IntPtr hProcess, hThread;
+        public int dwProcessId, dwThreadId;
+    }
+
+    // Native layout (WTS_PROCESS_INFOW): SessionId, ProcessId, pProcessName, pUserSid.
+    // Field order must match or pProcessName reads garbage and PtrToStringUni
+    // faults with an AccessViolationException.
+    public struct WTS_PROCESS_INFO
+    {
+        public int SessionId;
+        public int ProcessId;
+        public IntPtr pProcessName;
+        public IntPtr pUserSid;
+    }
+
+    [DllImport("kernel32.dll")]                  public static extern uint  WTSGetActiveConsoleSessionId();
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadLibrary(string name);
+    [DllImport("kernel32.dll")]                  public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll")]                  public static extern bool  CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")]                  public static extern bool  AttachConsole(int pid);
+    [DllImport("kernel32.dll")]                  public static extern bool  AllocConsole();
+    [DllImport("user32.dll")]                    public static extern IntPtr GetThreadDesktop(int id);
+    [DllImport("kernel32.dll")]                  public static extern int   GetCurrentThreadId();
+    [DllImport("user32.dll")]                    public static extern bool  SetProcessDpiAwarenessContext(IntPtr ctx);
+    [DllImport("user32.dll")]                    public static extern bool  SetThreadDesktop(IntPtr desktop);
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    public static extern bool WTSQueryUserToken(uint sessionId, out IntPtr token);
+
+    // CharSet.Unicode picks WTSEnumerateProcessesW: the ANSI variant returns
+    // single-byte pProcessName strings that PtrToStringUni would read as UTF-16
+    // and run off the end, crashing with an AccessViolationException.
+    [DllImport("wtsapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool WTSEnumerateProcesses(IntPtr hServer, int reserved, uint version,
+                                                   out IntPtr ppProcessInfo, out uint pCount);
+    [DllImport("wtsapi32.dll")] public static extern void WTSFreeMemory(IntPtr pMemory);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool DuplicateTokenEx(IntPtr existing, int desiredAccess, IntPtr tokenAttributes,
+                                               int impersonationLevel, int tokenType, out IntPtr newToken);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool OpenProcessToken(IntPtr process, int access, out IntPtr token);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool CreateProcessAsUser(IntPtr token, string app, StringBuilder commandLine,
+        IntPtr processSecurity, IntPtr threadSecurity, bool inheritHandles, uint creationFlags,
+        IntPtr environment, string currentDirectory, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+
+    [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(uint access, bool inherit, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr OpenDesktop(string name, uint flags, bool inherit, uint access);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool GetUserObjectInformation(IntPtr obj, int index, StringBuilder info, uint length, out uint needed);
+
+    // If the process we were injected into is on a different desktop than the active one
+    // (e.g. we are on "Default" but the logon screen is running on "Winlogon"), move the UI thread.
+    public static void AttachToInputDesktop()
+    {
+        try
+        {
+            uint access = DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW
+                        | DESKTOP_CREATEMENU | DESKTOP_SWITCHDESKTOP;
+
+            IntPtr input = OpenInputDesktop(0, false, access);
+            if (input == IntPtr.Zero) return;
+
+            var inName = new StringBuilder(256);
+            uint need;
+            if (!GetUserObjectInformation(input, UOI_NAME, inName, (uint)inName.Capacity, out need))
+            { CloseHandle(input); return; }
+
+            IntPtr cur = GetThreadDesktop(GetCurrentThreadId());
+            var curName = new StringBuilder(256);
+            GetUserObjectInformation(cur, UOI_NAME, curName, (uint)curName.Capacity, out need);
+
+            if (curName.ToString() != inName.ToString())
+            {
+                IntPtr target = OpenDesktop(inName.ToString(), 0, false, access);
+                if (target != IntPtr.Zero) { SetThreadDesktop(target); CloseHandle(target); }
+            }
+            CloseHandle(input);
+        }
+        catch { }
+    }
+
+    // Name of a desktop handle ("Default", "Winlogon", ...) or null.
+    public static string DesktopName(IntPtr desktop)
+    {
+        if (desktop == IntPtr.Zero) return null;
+        try
+        {
+            var sb = new StringBuilder(256);
+            uint need;
+            if (!GetUserObjectInformation(desktop, UOI_NAME, sb, (uint)sb.Capacity, out need)) return null;
+            return sb.ToString();
+        }
+        catch { return null; }
+    }
+
+    // Name of the session's active (input) desktop.
+    public static string InputDesktopName()
+    {
+        IntPtr input = OpenInputDesktop(0, false, DESKTOP_READOBJECTS);
+        if (input == IntPtr.Zero) return null;
+        try { return DesktopName(input); }
+        finally { CloseHandle(input); }
+    }
+}
