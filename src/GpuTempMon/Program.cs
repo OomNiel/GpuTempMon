@@ -41,6 +41,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Management;
+using Microsoft.Win32;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -202,6 +203,16 @@ internal static class Daemon
         Native.CloseHandle(userToken);
         if (primary == IntPtr.Zero) return null;
 
+        // The child must see the logged-in user's environment, not the daemon's:
+        // with lpEnvironment = NULL it inherits the SYSTEM environment, whose
+        // LOCALAPPDATA points into the service profile - the UI then cannot find
+        // the Strata engine under %LOCALAPPDATA%\Strata and the AI status stays
+        // empty. CreateProcessAsUser rejects the block returned by
+        // CreateEnvironmentBlock on this machine (ERROR_INVALID_PARAMETER), so we
+        // lay out a minimal block ourselves from the user's registry hive. On any
+        // failure we fall back to no environment block, as before.
+        IntPtr env = BuildUserEnvironment(primary);
+
         try
         {
             string exe = Process.GetCurrentProcess().MainModule.FileName;
@@ -215,14 +226,184 @@ internal static class Daemon
             if (Program.NoServerArg) cmdline.Append(" --no-server");
 
             var pi = new Native.PROCESS_INFORMATION();
+            uint flags = env != IntPtr.Zero ? 0x00000400u : 0u;   // CREATE_UNICODE_ENVIRONMENT
             bool ok = Native.CreateProcessAsUser(primary, null,
                 cmdline,
-                IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, Path.GetDirectoryName(exe),
+                IntPtr.Zero, IntPtr.Zero, false, flags, env, Path.GetDirectoryName(exe),
                 ref si, out pi);
+            if (!ok && env != IntPtr.Zero)
+            {
+                // The environment block was rejected; retry inheriting the daemon's
+                // environment so the window still comes up (AI status then empty).
+                si.cb = Marshal.SizeOf(typeof(Native.STARTUPINFO));
+                ok = Native.CreateProcessAsUser(primary, null,
+                    cmdline,
+                    IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, Path.GetDirectoryName(exe),
+                    ref si, out pi);
+                Log("ui launch retry-no-env ok=" + ok + " err=" + Marshal.GetLastWin32Error());
+            }
+            Log("ui launch ok=" + ok + " err=" + Marshal.GetLastWin32Error() + " env=" + (env != IntPtr.Zero ? "user" : "inherit"));
 
             return ok ? Process.GetProcessById(pi.dwProcessId) : null;
         }
-        finally { Native.CloseHandle(primary); }
+        finally
+        {
+            Native.CloseHandle(primary);
+            if (env != IntPtr.Zero) Marshal.FreeHGlobal(env);
+        }
+    }
+
+    // Builds a minimal environment block (multi-SZ, double-null terminated) for
+    // the token's user, so the launched UI sees the user's USERPROFILE /
+    // LOCALAPPDATA / APPDATA / TEMP and the PATH, plus the machine-wide
+    // SystemRoot / windir its socket layer needs - not the daemon's SYSTEM
+    // profile ones. On Windows 10/11 the profile variables live in HKU\<SID>\
+    // "Volatile Environment", not in the "Environment" key, so they are read
+    // from there; TEMP / TMP / Path come from "Environment" (REG_EXPAND_SZ)
+    // and the machine values from HKLM. The values are read unexpanded and
+    // %USERPROFILE% is substituted here: letting GetValue expand them in the
+    // daemon's SYSTEM context would resolve it to the service profile.
+    // Returns IntPtr.Zero on any failure.
+    private static IntPtr BuildUserEnvironment(IntPtr token)
+    {
+        try
+        {
+            var kv = new List<string>();
+
+            string sid = UserSidOf(token);
+            string userProfile = null;
+            string userPath = null;
+            if (sid != null)
+            {
+                RegistryKey hku = RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64);
+                RegistryKey envKey = hku.OpenSubKey(sid + @"\Environment");
+                RegistryKey volKey = hku.OpenSubKey(sid + @"\Volatile Environment");
+                using (envKey)
+                using (volKey)
+                {
+                    userProfile = ReadValue(volKey, "USERPROFILE");
+
+                    Add(kv, volKey, "USERPROFILE");
+                    Add(kv, volKey, "USERDOMAIN");
+                    Add(kv, volKey, "USERNAME");
+                    Add(kv, volKey, "APPDATA");
+                    Add(kv, volKey, "LOCALAPPDATA");
+
+                    AddExpanded(kv, envKey, "TEMP", userProfile);
+                    AddExpanded(kv, envKey, "TMP", userProfile);
+                    userPath = Expand(ReadValue(envKey, "Path"), userProfile);
+                }
+
+                // Standard locations when the hive carries none.
+                if (userProfile != null)
+                {
+                    AddIfMissing(kv, "USERPROFILE", userProfile);
+                    AddIfMissing(kv, "APPDATA", userProfile + @"\AppData\Roaming");
+                    AddIfMissing(kv, "LOCALAPPDATA", userProfile + @"\AppData\Local");
+                    AddIfMissing(kv, "TEMP", userProfile + @"\AppData\Local\Temp");
+                    AddIfMissing(kv, "TMP", userProfile + @"\AppData\Local\Temp");
+                }
+            }
+
+            RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using (RegistryKey se = hklm.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"))
+            {
+                // One merged PATH: user entries first, machine entries after.
+                // Duplicate names in the block would hide the machine path,
+                // because the first occurrence of a name wins.
+                string machinePath = Expand(ReadValue(se, "Path"), userProfile);
+                string path = string.IsNullOrEmpty(userPath) ? machinePath
+                            : string.IsNullOrEmpty(machinePath) ? userPath
+                            : userPath + ";" + machinePath;
+                if (!string.IsNullOrEmpty(path)) kv.Add("Path=" + path);
+
+                AddExpanded(kv, se, "SystemRoot", null);
+            }
+
+            // SystemRoot and windir are not stored in the registry - the kernel
+            // injects them into every process environment, so the read above
+            // finds nothing on most machines. Without SystemRoot the UI's socket
+            // layer fails to initialize and the LAN servers never bind, so take
+            // both from the daemon's own environment: they are machine-wide and
+            // identical for every user.
+            string sysRoot = Environment.GetEnvironmentVariable("SystemRoot");
+            if (!string.IsNullOrEmpty(sysRoot)) AddIfMissing(kv, "SystemRoot", sysRoot);
+            string windir = Environment.GetEnvironmentVariable("windir");
+            if (!string.IsNullOrEmpty(windir)) AddIfMissing(kv, "windir", windir);
+
+            if (kv.Count == 0) return IntPtr.Zero;
+
+            StringBuilder block = new StringBuilder();
+            foreach (string s in kv) block.Append(s).Append('\0');
+            block.Append('\0');                       // final empty string -> double-null terminator
+            byte[] raw = Encoding.Unicode.GetBytes(block.ToString());
+
+            IntPtr mem = Marshal.AllocHGlobal(raw.Length + 2);   // fixed, readable memory for the block
+            Marshal.Copy(raw, 0, mem, raw.Length);
+            Marshal.WriteInt16(IntPtr.Add(mem, raw.Length), 0);   // explicit trailing null
+            return mem;
+        }
+        catch (Exception ex) { Log("envbuild exception: " + ex.Message); return IntPtr.Zero; }
+    }
+
+    // Unexpanded string value, or null. DoNotExpandEnvironmentNames keeps
+    // REG_EXPAND_SZ raw - the daemon must not expand %USERPROFILE% against
+    // its own SYSTEM environment.
+    private static string ReadValue(RegistryKey key, string name)
+    {
+        if (key == null) return null;
+        return key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+    }
+
+    private static void Add(List<string> kv, RegistryKey key, string name)
+    {
+        string v = ReadValue(key, name);
+        if (!string.IsNullOrEmpty(v)) kv.Add(name + "=" + v);
+    }
+
+    // Adds a value expanded against the user's own variables.
+    private static void AddExpanded(List<string> kv, RegistryKey key, string name, string userProfile)
+    {
+        string v = Expand(ReadValue(key, name), userProfile);
+        if (!string.IsNullOrEmpty(v)) kv.Add(name + "=" + v);
+    }
+
+    // %USERPROFILE% substitution plus standard expansion. The daemon must not
+    // expand against its own SYSTEM environment, so the user's profile path
+    // goes in first and ExpandEnvironmentVariables only fills the rest.
+    private static string Expand(string v, string userProfile)
+    {
+        if (v == null) return null;
+        if (userProfile != null) v = v.Replace("%USERPROFILE%", userProfile);
+        return Environment.ExpandEnvironmentVariables(v);
+    }
+
+    private static void AddIfMissing(List<string> kv, string name, string value)
+    {
+        foreach (string s in kv)
+            if (s.StartsWith(name + "=", StringComparison.OrdinalIgnoreCase)) return;
+        kv.Add(name + "=" + value);
+    }
+
+    // The SID string of the user a token belongs to, or null.
+    private static string UserSidOf(IntPtr token)
+    {
+        uint len;
+        Native.GetTokenInformation(token, 1, IntPtr.Zero, 0, out len);   // TokenUser = 1
+        if (len == 0) return null;
+
+        IntPtr buf = Marshal.AllocHGlobal((int)len);
+        try
+        {
+            if (!Native.GetTokenInformation(token, 1, buf, len, out len)) return null;
+            IntPtr sid = Marshal.ReadIntPtr(buf);          // TOKEN_USER.User.Sid
+            if (sid == IntPtr.Zero) return null;
+            IntPtr str;
+            if (!Native.ConvertSidToStringSid(sid, out str)) return null;
+            try { return Marshal.PtrToStringUni(str); }
+            finally { Native.LocalFree(str); }
+        }
+        finally { Marshal.FreeHGlobal(buf); }
     }
 
     // Fallback for the logon screen, where no user token exists yet: borrow the token of
@@ -1707,6 +1888,17 @@ internal static class Native
 
     [DllImport("advapi32.dll", SetLastError = true)]
     public static extern bool OpenProcessToken(IntPtr process, int access, out IntPtr token);
+
+    // Reads the user's SID from a token (TokenUser = 1) so the daemon can locate
+    // the logged-in user's registry hive (HKU\<SID>) and build an environment
+    // block for the child process.
+    [DllImport("advapi32.dll")]
+    public static extern bool GetTokenInformation(IntPtr token, int infoClass, IntPtr tokenInfo, uint length, out uint returnLength);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool ConvertSidToStringSid(IntPtr sid, out IntPtr stringSid);
+
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr LocalFree(IntPtr hMem);
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern bool CreateProcessAsUser(IntPtr token, string app, StringBuilder commandLine,
