@@ -194,6 +194,9 @@ Notes:
   reach port 8597 can change the loaded model. Restrict the firewall rule to the
   trusted subnet, or start with `--no-server`, when that is not wanted.
 
+Exact request lines, curl/PowerShell examples, URL-encoding rules and every
+error response are documented in **`Remote commands.md`** in the project root.
+
 ## Temperature readers (fallback order)
 
 1. **NVIDIA NVML** (`nvml.dll`) — free to attempt, fails instantly if absent.
