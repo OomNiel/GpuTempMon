@@ -8,7 +8,8 @@ login screen before sign-in and follows the active desktop afterwards.
 While the window runs, the readings are also served to other PCs on the LAN:
 a web dashboard, a JSON API and a raw TCP socket (see Remote access). When the
 Strata terminal engine runs, its current AI activity and token rate are shown
-alongside the temperature (see AI activity).
+alongside the temperature, and the saved Strata launch presets can be listed
+and swapped from the LAN (see AI activity and Strata model control).
 Supports NVIDIA (NVML) and AMD Radeon
 (LibreHardwareMonitor/ADLX, with ADL2, nvidia-smi and WMI fallbacks).
 
@@ -106,6 +107,8 @@ browser is enough for the web dashboard.
 | ------------- | ------------------------------- | ----- |
 | Web dashboard | `http://<gpu-pc>:8597/`         | Dark, colour-coded page; auto-refreshes every 5 s. |
 | JSON API      | `http://<gpu-pc>:8597/api/temp` | `{"host", "updated", "main", "sensors":[...], "ai":{...}}` for scripts. |
+| Strata presets | `http://<gpu-pc>:8597/GetPresetModels` | JSON list of the saved Strata launch presets. |
+| Strata model swap | `http://<gpu-pc>:8597/Swop/<preset>` | Stops the currently serving model and restarts Strata with the named preset. URL-encode spaces as `%20`. |
 | TCP socket    | `<gpu-pc>:8598`                 | JSON lines: a snapshot on connect and every 5 s. Send any line (e.g. `ping`) to request one immediately; `quit` disconnects. |
 
 `<gpu-pc>` is the machine's name or its IPv4 address (`ipconfig` on the GPU
@@ -125,6 +128,12 @@ approving it creates the same rule.
 Examples from the remote PC:
 
     curl http://<gpu-pc>:8597/api/temp
+    curl http://<gpu-pc>:8597/GetPresetModels
+    curl "http://<gpu-pc>:8597/Swop/Compact%20256K"
+
+    # The Strata endpoints need the Strata terminal installed and the
+    # GpuTempMon window running. /Swop/<preset> stops the model that is
+    # currently serving and restarts Strata with that saved preset.
 
     # one-shot reading over the TCP socket (PowerShell)
     $c = New-Object Net.Sockets.TcpClient('gpu-pc', 8598)
@@ -142,6 +151,48 @@ served as the `ai` object in the JSON API (`activity`, `tokPerSecond`,
 terminal interface uses (found via `%LOCALAPPDATA%\Strata\procs\*.json`, then
 `%LOCALAPPDATA%\Strata\runtime\<profile>.server.log`); nothing is installed,
 and a generation that dies mid-line is reported as idle after 20 s.
+
+### Strata model control
+
+Two further LAN routes let another PC drive the local Strata terminal without
+touching the GPU PC. They are served by the window process on the same port as
+the dashboard:
+
+| Route | Effect |
+| ----- | ------ |
+| `GET /GetPresetModels` | Returns the saved Strata launch presets as JSON. The Strata CLI's own `launch --list-presets --output json` object is forwarded unchanged (`schema_version`, `ok`, `presets[]` with `name`, `family`, `model`, `context`, `tuned_at`, `last_used`, …). |
+| `GET /Swop/<preset>` | Stops the model that is currently serving and restarts Strata with the named saved preset (`strata launch --preset "<preset>" --restart --no-tui`). Replies `{"ok":true,"preset":"…","message":"Strata model swap completed."}` once the new model is up. |
+
+Preset names are matched case-insensitively against the live preset list and
+URL-decoded first, so `http://<gpu-pc>:8597/Swop/UD-Q4_K_M%20256K` selects the
+`UD-Q4_K_M 256K` preset. An unknown name is rejected with HTTP 400 and the
+known presets are listed in the error text, so a typo can never stop a running
+model. A query string is ignored (`/Swop/<preset>?x=1` works).
+
+Status codes for `/Swop/<preset>`:
+
+| Code | Meaning |
+| ---- | ------- |
+| 200 | Previous model stopped, named preset launched and ready. |
+| 400 | Missing or invalid preset name, or the preset does not exist. |
+| 409 | Another swap is still running - only one may run at a time. |
+| 500 | The Strata CLI failed; its output is in the `error` field. |
+| 502 | The preset list could not be read (Strata CLI missing or failing). |
+| 504 | The launch did not finish within 30 minutes; the process tree is killed. |
+
+Notes:
+
+- Requirements: the Strata terminal installed
+  (`%LOCALAPPDATA%\Strata\terminal\current\bin\strata.cmd`) and the GpuTempMon
+  **window** running. The routes live in the window process, which runs as the
+  logged-in user; the session-0 daemon does not serve them.
+- A swap takes as long as the model needs to load - minutes for large models -
+  and the request only returns when the new model is ready, so give the HTTP
+  client a long timeout (e.g. `curl --max-time 1800`).
+- Only one swap runs at a time; concurrent requests get 409 instead of racing.
+- The routes are unauthenticated and reachable from the LAN: anyone who can
+  reach port 8597 can change the loaded model. Restrict the firewall rule to the
+  trusted subnet, or start with `--no-server`, when that is not wanted.
 
 ## Temperature readers (fallback order)
 

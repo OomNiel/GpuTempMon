@@ -14,6 +14,8 @@
  * LAN access (the servers run with the window; both ports move with --port N):
  *   http://<ip>:8597/          web dashboard, auto-refreshing every 5 s
  *   http://<ip>:8597/api/temp  JSON with every sensor reading
+ *   http://<ip>:8597/GetPresetModels  list Strata launch presets
+ *   http://<ip>:8597/Swop/<preset>    stop current model, restart Strata with preset
  *   tcp  <ip>:8598             JSON lines: snapshot on connect and every 5 s;
  *                              send any line to request one now, "quit" to close.
  *   --port N                   http on N, tcp on N+1 (default N = 8597)
@@ -1084,6 +1086,8 @@ internal static class Server
                     int sp2 = line.IndexOf(' ', sp1 + 1);
                     path = sp2 > sp1 ? line.Substring(sp1 + 1, sp2 - sp1 - 1) : line.Substring(sp1 + 1);
                 }
+                int q = path.IndexOf('?');
+                if (q >= 0) path = path.Substring(0, q);
 
                 if (!string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1096,6 +1100,20 @@ internal static class Server
                 else if (path == "/api/temp" || path == "/api")
                 {
                     Send(ns, 200, "OK", "application/json; charset=utf-8", Json());
+                }
+                else if (path.Equals("/GetPresetModels", StringComparison.OrdinalIgnoreCase))
+                {
+                    int code; string body;
+                    GetPresetModels(out code, out body);
+                    Send(ns, code, Reason(code), "application/json; charset=utf-8", body);
+                }
+                else if (path.StartsWith("/Swop/", StringComparison.OrdinalIgnoreCase))
+                {
+                    string preset = path.Substring("/Swop/".Length);
+                    try { preset = Uri.UnescapeDataString(preset); } catch { }
+                    int code; string body;
+                    Swop(preset, out code, out body);
+                    Send(ns, code, Reason(code), "application/json; charset=utf-8", body);
                 }
                 else
                 {
@@ -1120,6 +1138,289 @@ internal static class Server
         ns.Write(h, 0, h.Length);
         ns.Write(b, 0, b.Length);
         ns.Flush();
+    }
+
+    /* ------------------------- Strata model control ------------------------- */
+
+    private const int StrataListTimeoutMs = 60000;
+    private const int StrataSwapTimeoutMs = 30 * 60 * 1000;
+    private static int _swapRunning;
+
+    // GET /GetPresetModels: forward Strata's own JSON preset list. Keeping the
+    // CLI's object shape means new preset fields stay visible to LAN clients.
+    private static void GetPresetModels(out int code, out string body)
+    {
+        string stdout, stderr;
+        int rc = RunStrata("launch --list-presets --output json", StrataListTimeoutMs, out stdout, out stderr);
+        if (rc == 0)
+        {
+            code = 200;
+            body = string.IsNullOrWhiteSpace(stdout)
+                ? Err("Strata returned an empty preset list.")
+                : stdout;
+            return;
+        }
+        code = 502;
+        body = Err("Could not list Strata presets: " + FirstText(stderr, stdout));
+    }
+
+    // GET /Swop/<preset>: verify the preset exists, then let Strata stop the
+    // currently serving model and start the named one. Only one swap may run
+    // at a time; the lock is released even when the CLI fails or times out.
+    private static void Swop(string preset, out int code, out string body)
+    {
+        if (string.IsNullOrWhiteSpace(preset))
+        {
+            code = 400;
+            body = Err("Missing Strata preset name.");
+            return;
+        }
+        if (HasInvalidArgChars(preset))
+        {
+            code = 400;
+            body = Err("Strata preset name contains invalid characters.");
+            return;
+        }
+        if (Interlocked.CompareExchange(ref _swapRunning, 1, 0) != 0)
+        {
+            code = 409;
+            body = Err("A Strata model swap is already running.");
+            return;
+        }
+        try
+        {
+            string list, listErr;
+            int listCode = RunStrata("launch --list-presets --output json", StrataListTimeoutMs, out list, out listErr);
+            if (listCode != 0)
+            {
+                code = 502;
+                body = Err("Could not verify Strata preset: " + FirstText(listErr, list));
+                return;
+            }
+
+            List<string> presets = ParsePresetNames(list);
+            string match = null;
+            foreach (string name in presets)
+                if (string.Equals(name, preset, StringComparison.OrdinalIgnoreCase)) { match = name; break; }
+            if (match == null)
+            {
+                code = 400;
+                body = Err("Unknown Strata preset: " + preset + ". Known presets: " + string.Join(", ", presets.ToArray()));
+                return;
+            }
+
+            string stdout, stderr;
+            int rc = RunStrata("launch --preset " + QuoteArg(match) + " --restart --no-tui",
+                               StrataSwapTimeoutMs, out stdout, out stderr);
+            if (rc == 0)
+            {
+                code = 200;
+                body = "{\"ok\":true,\"preset\":" + Js(match) + ",\"message\":\"Strata model swap completed.\"}";
+            }
+            else
+            {
+                code = rc == -3 ? 504 : 500;
+                body = Err("Strata model swap failed: " + FirstText(stderr, stdout));
+            }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _swapRunning, 0);
+        }
+    }
+
+    // Runs the Strata CLI without a window and captures both streams. Returns
+    // the process exit code, or a negative value when the CLI could not be
+    // started (-1), failed to start (-2), or timed out (-3).
+    private static int RunStrata(string arguments, int timeoutMs, out string stdout, out string stderr)
+    {
+        stdout = "";
+        stderr = "";
+        string cli = FindStrataCli();
+        if (cli == null)
+        {
+            stderr = "Strata CLI not found. Expected %LOCALAPPDATA%\\Strata\\terminal\\current\\bin\\strata.cmd.";
+            return -1;
+        }
+
+        try
+        {
+            var psi = new ProcessStartInfo();
+            psi.FileName = cli;
+            psi.Arguments = arguments;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+            psi.WorkingDirectory = Path.GetDirectoryName(cli);
+
+            StringBuilder ob = new StringBuilder();
+            StringBuilder eb = new StringBuilder();
+            using (Process p = new Process())
+            {
+                p.StartInfo = psi;
+                p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data != null) lock (ob) ob.AppendLine(e.Data);
+                };
+                p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data != null) lock (eb) eb.AppendLine(e.Data);
+                };
+                p.Start();
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+
+                if (!p.WaitForExit(timeoutMs))
+                {
+                    KillTree(p.Id);
+                    try { p.WaitForExit(); } catch { }
+                    stdout = ob.ToString();
+                    stderr = "Strata command timed out after " + (timeoutMs / 1000) + " s." + Environment.NewLine + eb.ToString();
+                    return -3;
+                }
+                p.WaitForExit();
+                stdout = ob.ToString();
+                stderr = eb.ToString();
+                return p.ExitCode;
+            }
+        }
+        catch (Exception ex)
+        {
+            stderr = ex.Message;
+            return -2;
+        }
+    }
+
+    private static string FindStrataCli()
+    {
+        string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                    @"Strata\terminal\current\bin\strata.cmd");
+        if (File.Exists(local)) return local;
+
+        foreach (string prog in new[]
+        {
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+        })
+        {
+            if (string.IsNullOrEmpty(prog)) continue;
+            string p = Path.Combine(prog, @"Strata\terminal\current\bin\strata.cmd");
+            if (File.Exists(p)) return p;
+        }
+        return null;
+    }
+
+    // A timed-out Strata launch can leave its Python/server child running, so
+    // the whole process tree is ended rather than only the batch wrapper.
+    private static void KillTree(int pid)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo();
+            psi.FileName = "taskkill.exe";
+            psi.Arguments = "/PID " + pid + " /T /F";
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            Process.Start(psi);
+        }
+        catch
+        {
+            try { Process.GetProcessById(pid).Kill(); } catch { }
+        }
+    }
+
+    // Minimal reader for the CLI's preset JSON: pulls every "name" string out
+    // of the preset objects. The CLI owns the full schema; GpuTempMon only
+    // needs the names for validation and the unknown-preset error message.
+    private static List<string> ParsePresetNames(string json)
+    {
+        List<string> names = new List<string>();
+        if (string.IsNullOrWhiteSpace(json)) return names;
+        MatchCollection matches = Regex.Matches(json, "\"name\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+        foreach (Match m in matches)
+            names.Add(JsonUnescape(m.Groups[1].Value));
+        return names;
+    }
+
+    private static string JsonUnescape(string s)
+    {
+        if (s == null || s.IndexOf('\\') < 0) return s;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (c != '\\' || i == s.Length - 1) { sb.Append(c); continue; }
+            char n = s[++i];
+            switch (n)
+            {
+                case '"':  sb.Append('"');  break;
+                case '\\': sb.Append('\\'); break;
+                case '/':  sb.Append('/');  break;
+                case 'b':  sb.Append('\b'); break;
+                case 'f':  sb.Append('\f'); break;
+                case 'n':  sb.Append('\n'); break;
+                case 'r':  sb.Append('\r'); break;
+                case 't':  sb.Append('\t'); break;
+                case 'u':
+                    if (i + 4 < s.Length)
+                    {
+                        int code;
+                        if (int.TryParse(s.Substring(i + 1, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                        {
+                            sb.Append((char)code);
+                            i += 4;
+                        }
+                        else sb.Append(n);
+                    }
+                    else sb.Append(n);
+                    break;
+                default: sb.Append(n); break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static bool HasInvalidArgChars(string s)
+    {
+        foreach (char c in s)
+            if (c == '"' || c < 32) return true;
+        return false;
+    }
+
+    private static string QuoteArg(string value)
+    {
+        return "\"" + value + "\"";
+    }
+
+    private static string Err(string message)
+    {
+        return "{\"ok\":false,\"error\":" + Js(message) + "}";
+    }
+
+    private static string FirstText(string first, string second)
+    {
+        string s = !string.IsNullOrWhiteSpace(first) ? first : second;
+        if (string.IsNullOrWhiteSpace(s)) return "no Strata output";
+        s = s.Trim();
+        return s.Length > 2000 ? s.Substring(0, 2000) + "..." : s;
+    }
+
+    private static string Reason(int code)
+    {
+        switch (code)
+        {
+            case 200: return "OK";
+            case 400: return "Bad Request";
+            case 404: return "Not Found";
+            case 409: return "Conflict";
+            case 500: return "Internal Server Error";
+            case 502: return "Bad Gateway";
+            case 504: return "Gateway Timeout";
+            default:  return "OK";
+        }
     }
 
     /* ------------------------------- TCP ------------------------------- */
