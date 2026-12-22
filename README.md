@@ -77,7 +77,7 @@ Nothing else to install - .NET Framework 4.8 ships with Windows 11.
 A zip plus autostart helpers is assembled in `dist\`:
 
     dist\GpuTempMon\             GpuTempMon.exe + runtime DLLs + README + *.bat
-    dist\GpuTempMon-0.2.0.zip    the same folder, zipped
+    dist\GpuTempMon-0.2.1.zip    the same folder, zipped
 
 `install-autostart.bat` (run as administrator) registers the daemon to start
 with Windows; `uninstall-autostart.bat` removes it. To rebuild the package:
@@ -87,7 +87,9 @@ and `Remote commands.md` into `dist\GpuTempMon` and compress it.
 ## Optional autostart (daemon)
 
 Register the daemon to run as SYSTEM at startup. It re-launches the UI window in
-the interactive session (even before logon) and logs to
+the interactive session (even before logon - it borrows a SYSTEM token from the
+logon screen, then relaunches the window with the signed-in user's token and
+environment once someone signs in) and logs to
 `C:\ProgramData\GpuTempMon\daemon.log`. Closing the window (STOP button or the X)
 counts as a user shutdown: the daemon keeps it closed for that session and only
 re-opens it on the next power-on boot (or a new sign-in session):

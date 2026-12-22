@@ -151,20 +151,32 @@ internal static class Daemon
 
             uint runningSession = 0;
             uint stoppedSession = 0;      // session whose UI the user closed; stay closed there
+            uint loggedSession = uint.MaxValue;
             Process ui = null;
+            bool uiAsUser = false;        // UI runs with the signed-in user's token
 
             while (true)
             {
                 try
                 {
                     uint session = Native.WTSGetActiveConsoleSessionId();
+                    if (session != loggedSession) { loggedSession = session; Log("console session " + session); }
                     if (session == 0) { Thread.Sleep(5000); continue; }        // no one at the console
 
                     if (ui != null && !ui.HasExited)
                     {
-                        if (session == runningSession) { Thread.Sleep(3000); continue; }
-                        try { ui.Kill(); } catch { }   // session changed (sign-out / sign-in)
+                        if (session == runningSession && (uiAsUser || !UserTokenAvailable(session)))
+                        { Thread.Sleep(3000); continue; }
+
+                        // Either the session changed (sign-out / sign-in), or the
+                        // window came up on the logon screen with a borrowed token
+                        // and the user has now signed in: replace it with a fresh
+                        // UI so it runs as the user with the user's environment
+                        // (Strata AI status and LAN model control).
+                        if (session == runningSession) Log("user signed in to session " + session + " - relaunching the UI as the user");
+                        try { ui.Kill(); ui.WaitForExit(10000); } catch { }
                         ui = null;
+                        uiAsUser = false;
                     }
                     else if (ui != null && ui.HasExited)
                     {
@@ -174,15 +186,16 @@ internal static class Daemon
                         // or when a new session appears.
                         stoppedSession = runningSession;
                         ui = null;
+                        uiAsUser = false;
                         Log("ui exited; staying closed for session " + runningSession);
                     }
 
                     if (session == stoppedSession) { Thread.Sleep(5000); continue; }
 
-                    ui = TryLaunchUi(session);
+                    ui = TryLaunchUi(session, out uiAsUser);
                     runningSession = session;
                     stoppedSession = 0;
-                    if (ui != null) Log("ui pid=" + ui.Id + " session=" + session);
+                    if (ui != null) Log("ui pid=" + ui.Id + " session=" + session + " token=" + (uiAsUser ? "user" : "logon-screen"));
                     else Thread.Sleep(5000);
                 }
                 catch (Exception ex) { Log("error: " + ex.Message); Thread.Sleep(5000); }
@@ -190,20 +203,58 @@ internal static class Daemon
         }
     }
 
-    private static Process TryLaunchUi(uint sessionId)
+    // True once a user is signed in to the session: WTSQueryUserToken only
+    // returns a token for a logged-on session.
+    private static bool UserTokenAvailable(uint sessionId)
     {
-        IntPtr userToken = IntPtr.Zero;
+        IntPtr token;
+        if (!Native.WTSQueryUserToken(sessionId, out token) || token == IntPtr.Zero) return false;
+        Native.CloseHandle(token);
+        return true;
+    }
+
+    // Failure lines are written once per distinct message: the attempt runs
+    // every 5 seconds, so the log must not fill with the same error.
+    private static string _lastLaunchProblem;
+    private static void LogLaunchProblem(string msg)
+    {
+        if (msg == _lastLaunchProblem) return;
+        _lastLaunchProblem = msg;
+        Log(msg);
+    }
+
+    private static Process TryLaunchUi(uint sessionId, out bool userToken)
+    {
+        IntPtr token = IntPtr.Zero;
+        userToken = false;
 
         // Normal path: token of the user logged into that session.
-        if (!Native.WTSQueryUserToken(sessionId, out userToken) || userToken == IntPtr.Zero)
-            userToken = TokenOfSessionProcess(sessionId);   // works on the pre-logon screen
-        if (userToken == IntPtr.Zero) return null;
+        if (Native.WTSQueryUserToken(sessionId, out token) && token != IntPtr.Zero)
+        {
+            userToken = true;
+        }
+        else
+        {
+            // Logon screen: nobody is signed in yet, so borrow the token of a
+            // process that already runs in the session (LogonUI / winlogon).
+            token = TokenOfSessionProcess(sessionId);
+            if (token == IntPtr.Zero)
+            {
+                LogLaunchProblem("ui launch: no token for session " + sessionId);
+                return null;
+            }
+        }
 
         IntPtr primary = IntPtr.Zero;
-        Native.DuplicateTokenEx(userToken, Native.TOKEN_ASSIGN_PRIMARY | Native.TOKEN_DUPLICATE | Native.TOKEN_QUERY,
+        bool dup = Native.DuplicateTokenEx(token, Native.TOKEN_ASSIGN_PRIMARY | Native.TOKEN_DUPLICATE | Native.TOKEN_QUERY,
             IntPtr.Zero, Native.SecurityImpersonation, Native.TokenPrimary, out primary);
-        Native.CloseHandle(userToken);
-        if (primary == IntPtr.Zero) return null;
+        int dupErr = Marshal.GetLastWin32Error();
+        Native.CloseHandle(token);
+        if (!dup || primary == IntPtr.Zero)
+        {
+            LogLaunchProblem("ui launch: DuplicateTokenEx failed err=" + dupErr);
+            return null;
+        }
 
         // The child must see the logged-in user's environment, not the daemon's:
         // with lpEnvironment = NULL it inherits the SYSTEM environment, whose
@@ -233,6 +284,7 @@ internal static class Daemon
                 cmdline,
                 IntPtr.Zero, IntPtr.Zero, false, flags, env, Path.GetDirectoryName(exe),
                 ref si, out pi);
+            int err = Marshal.GetLastWin32Error();
             if (!ok && env != IntPtr.Zero)
             {
                 // The environment block was rejected; retry inheriting the daemon's
@@ -242,11 +294,18 @@ internal static class Daemon
                     cmdline,
                     IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, Path.GetDirectoryName(exe),
                     ref si, out pi);
-                Log("ui launch retry-no-env ok=" + ok + " err=" + Marshal.GetLastWin32Error());
+                err = Marshal.GetLastWin32Error();
+                if (!ok) LogLaunchProblem("ui launch retry-no-env ok=False err=" + err);
             }
-            Log("ui launch ok=" + ok + " err=" + Marshal.GetLastWin32Error() + " env=" + (env != IntPtr.Zero ? "user" : "inherit"));
+            if (!ok)
+            {
+                LogLaunchProblem("ui launch ok=False err=" + err + " env=" + (env != IntPtr.Zero ? "user" : "inherit"));
+                return null;
+            }
 
-            return ok ? Process.GetProcessById(pi.dwProcessId) : null;
+            _lastLaunchProblem = null;
+            Log("ui launch ok=True token=" + (userToken ? "user" : "logon-screen") + " env=" + (env != IntPtr.Zero ? "user" : "inherit"));
+            return Process.GetProcessById(pi.dwProcessId);
         }
         finally
         {
@@ -409,7 +468,9 @@ internal static class Daemon
     }
 
     // Fallback for the logon screen, where no user token exists yet: borrow the token of
-    // a process that already runs in that session (LogonUI.exe is the preferred donor).
+    // a process that already runs in that session (LogonUI.exe is the preferred donor,
+    // then winlogon.exe). Only SYSTEM tokens qualify - a window on the secure logon
+    // desktop needs them.
     private static IntPtr TokenOfSessionProcess(uint sessionId)
     {
         IntPtr info; uint count;
@@ -417,7 +478,7 @@ internal static class Daemon
         try
         {
             int size = Marshal.SizeOf(typeof(Native.WTS_PROCESS_INFO));
-            IntPtr fallback = IntPtr.Zero;
+            IntPtr logonui = IntPtr.Zero, winlogon = IntPtr.Zero, system = IntPtr.Zero;
 
             for (int i = 0; i < count; i++)
             {
@@ -428,21 +489,46 @@ internal static class Daemon
                 IntPtr hProc = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, wpi.ProcessId);
                 if (hProc == IntPtr.Zero) continue;
 
+                // TOKEN_DUPLICATE is required for DuplicateTokenEx below; with
+                // TOKEN_QUERY alone the duplicate fails with ERROR_ACCESS_DENIED
+                // and the logon screen never gets a UI process.
                 IntPtr tk;
-                bool got = Native.OpenProcessToken(hProc, Native.TOKEN_QUERY, out tk);
+                bool got = Native.OpenProcessToken(hProc, Native.TOKEN_QUERY | Native.TOKEN_DUPLICATE, out tk);
                 Native.CloseHandle(hProc);
                 if (!got || tk == IntPtr.Zero) continue;
 
                 IntPtr primary;
-                Native.DuplicateTokenEx(tk, Native.TOKEN_ASSIGN_PRIMARY | Native.TOKEN_DUPLICATE | Native.TOKEN_QUERY,
+                bool dup = Native.DuplicateTokenEx(tk, Native.TOKEN_ASSIGN_PRIMARY | Native.TOKEN_DUPLICATE | Native.TOKEN_QUERY,
                     IntPtr.Zero, Native.SecurityImpersonation, Native.TokenPrimary, out primary);
                 Native.CloseHandle(tk);
-                if (primary == IntPtr.Zero) continue;
+                if (!dup || primary == IntPtr.Zero) continue;
 
-                if (name.EndsWith("logonui.exe", StringComparison.OrdinalIgnoreCase)) return primary;
-                if (fallback == IntPtr.Zero) fallback = primary;
+                if (UserSidOf(primary) != "S-1-5-18")
+                {
+                    Native.CloseHandle(primary);
+                    continue;
+                }
+
+                if (name.EndsWith("logonui.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (logonui == IntPtr.Zero) logonui = primary; else Native.CloseHandle(primary);
+                }
+                else if (name.EndsWith("winlogon.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (winlogon == IntPtr.Zero) winlogon = primary; else Native.CloseHandle(primary);
+                }
+                else if (system == IntPtr.Zero)
+                {
+                    system = primary;
+                }
+                else Native.CloseHandle(primary);
             }
-            return fallback;
+
+            IntPtr best = logonui != IntPtr.Zero ? logonui : (winlogon != IntPtr.Zero ? winlogon : system);
+            if (logonui != IntPtr.Zero && logonui != best) Native.CloseHandle(logonui);
+            if (winlogon != IntPtr.Zero && winlogon != best) Native.CloseHandle(winlogon);
+            if (system != IntPtr.Zero && system != best) Native.CloseHandle(system);
+            return best;
         }
         finally { Native.WTSFreeMemory(info); }
     }
