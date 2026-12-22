@@ -927,6 +927,182 @@ internal static class Feed
     }
 }
 
+/* ---- Where Strata lives.
+
+   The window normally runs as the signed-in user, so %LOCALAPPDATA%\Strata is
+   the user's own folder. Before sign-in the session-0 daemon starts the window
+   with a borrowed logon-screen (SYSTEM) token, and that profile has no Strata:
+   its LOCALAPPDATA is the service profile. Then the folder of the user profile
+   that has Strata installed is used instead. Strata's procs, runtime and
+   launch-presets folders are private to that user (their presets hold the API
+   key), so the AI status is read under a token of that user borrowed from a
+   process they already run, and the Strata CLI is started with the same token. ---- */
+internal static class StrataHome
+{
+    private static readonly object Sync = new object();
+    private static bool _resolved;
+    private static string _localAppData;   // %LOCALAPPDATA% that holds Strata, or null
+    private static string _profile;        // its user profile when that is not the current one, else null
+    private static string _sid;            // the SID of that profile
+    private static IntPtr _profileToken;   // duplicated token of that user, once obtained
+    private static bool _tokenTried;
+
+    // The Strata data folder (...\AppData\Local\Strata), or null when no Strata exists.
+    public static string Root
+    {
+        get { Resolve(); return _localAppData == null ? null : Path.Combine(_localAppData, "Strata"); }
+    }
+
+    public static string LocalAppData { get { Resolve(); return _localAppData; } }
+
+    // The owning user profile (e.g. C:\Users\Niel) when Strata was found in
+    // another profile (the pre-logon SYSTEM window), else null.
+    public static string Profile { get { Resolve(); return _profile; } }
+
+    // A primary token of the profile owner, for the pre-logon SYSTEM window:
+    // Strata's per-user folders (procs, runtime, launch-presets) are private to
+    // the user, so a SYSTEM process cannot read them without that user's token.
+    // The token is borrowed from a process the user already runs in another
+    // session (the boot-time Strata autostart). IntPtr.Zero in the normal case
+    // (the window already runs as the user) or when the user has no process.
+    public static IntPtr ProfileToken
+    {
+        get
+        {
+            Resolve();
+            if (_profile == null) return IntPtr.Zero;
+            lock (Sync)
+            {
+                if (_tokenTried) return _profileToken;
+                _tokenTried = true;
+                _profileToken = FindProfileToken(_sid);
+                return _profileToken;
+            }
+        }
+    }
+
+    private static void Resolve()
+    {
+        lock (Sync)
+        {
+            if (_resolved) return;
+            _resolved = true;
+
+            string current = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (HasStrata(current)) { _localAppData = current; return; }
+
+            string best = null, bestSid = null;
+            DateTime bestWrite = DateTime.MinValue;
+            foreach (KeyValuePair<string, string> entry in UserProfiles())
+            {
+                string local = Path.Combine(entry.Key, "AppData", "Local");
+                if (!HasStrata(local)) continue;
+                DateTime write;
+                try { write = Directory.GetLastWriteTimeUtc(Path.Combine(local, "Strata")); }
+                catch { continue; }
+                if (best == null || write > bestWrite) { best = local; bestWrite = write; bestSid = entry.Value; }
+            }
+            if (best == null) return;
+
+            _localAppData = best;
+            _profile = Path.GetDirectoryName(Path.GetDirectoryName(best));   // <profile>\AppData\Local -> <profile>
+            _sid = bestSid;
+        }
+    }
+
+    private static bool HasStrata(string localAppData)
+    {
+        if (string.IsNullOrEmpty(localAppData)) return false;
+        try { return Directory.Exists(Path.Combine(localAppData, "Strata")); }
+        catch { return false; }
+    }
+
+    // Borrows the token of any live process owned by the user with that SID.
+    private static IntPtr FindProfileToken(string sid)
+    {
+        if (string.IsNullOrEmpty(sid)) return IntPtr.Zero;
+        IntPtr info; uint count;
+        if (!Native.WTSEnumerateProcesses(IntPtr.Zero, 0, 1, out info, out count)) return IntPtr.Zero;
+        try
+        {
+            int size = Marshal.SizeOf(typeof(Native.WTS_PROCESS_INFO));
+            for (int i = 0; i < count; i++)
+            {
+                var wpi = (Native.WTS_PROCESS_INFO)Marshal.PtrToStructure(
+                    (IntPtr)(info.ToInt64() + i * size), typeof(Native.WTS_PROCESS_INFO));
+                if (wpi.pUserSid == IntPtr.Zero) continue;
+
+                IntPtr sidStr;
+                if (!Native.ConvertSidToStringSid(wpi.pUserSid, out sidStr)) continue;
+                string procSid;
+                try { procSid = Marshal.PtrToStringUni(sidStr); }
+                finally { Native.LocalFree(sidStr); }
+                if (procSid != sid) continue;
+
+                IntPtr hProc = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, wpi.ProcessId);
+                if (hProc == IntPtr.Zero) continue;
+                IntPtr tk;
+                bool got = Native.OpenProcessToken(hProc, Native.TOKEN_DUPLICATE | Native.TOKEN_QUERY, out tk);
+                Native.CloseHandle(hProc);
+                if (!got || tk == IntPtr.Zero) continue;
+
+                IntPtr primary;
+                bool dup = Native.DuplicateTokenEx(tk, Native.TOKEN_ASSIGN_PRIMARY | Native.TOKEN_DUPLICATE | Native.TOKEN_QUERY,
+                    IntPtr.Zero, Native.SecurityImpersonation, Native.TokenPrimary, out primary);
+                Native.CloseHandle(tk);
+                if (dup && primary != IntPtr.Zero) return primary;
+            }
+            return IntPtr.Zero;
+        }
+        finally { Native.WTSFreeMemory(info); }
+    }
+
+    // Every user profile of the machine as (profile path, SID): ProfileList
+    // first, the Users folder as a fallback (SID null there).
+    private static List<KeyValuePair<string, string>> UserProfiles()
+    {
+        List<KeyValuePair<string, string>> list = new List<KeyValuePair<string, string>>();
+        try
+        {
+            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(
+                       @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"))
+            {
+                if (key != null)
+                {
+                    foreach (string sid in key.GetSubKeyNames())
+                    {
+                        string path = null;
+                        try
+                        {
+                            using (RegistryKey p = key.OpenSubKey(sid))
+                            {
+                                if (p != null) path = p.GetValue("ProfileImagePath") as string;
+                            }
+                        }
+                        catch { }
+                        if (!string.IsNullOrEmpty(path) && Directory.Exists(path))
+                            list.Add(new KeyValuePair<string, string>(path, sid));
+                    }
+                }
+            }
+        }
+        catch { }
+
+        if (list.Count == 0)
+        {
+            try
+            {
+                string users = Path.Combine(Path.GetPathRoot(Environment.SystemDirectory), "Users");
+                if (Directory.Exists(users))
+                    foreach (string dir in Directory.GetDirectories(users))
+                        list.Add(new KeyValuePair<string, string>(dir, null));
+            }
+            catch { }
+        }
+        return list;
+    }
+}
+
 /* ---- Strata AI activity, shown next to the GPU temperature in the window
    footer, on the web dashboard and as the "ai" field of the JSON API.
 
@@ -980,8 +1156,13 @@ internal static class Ai
     {
         lock (Sync)
         {
+            // Pre-logon the window is SYSTEM and the Strata folders are private to
+            // the user: read them under the user's token, when one is available.
+            IntPtr token = StrataHome.ProfileToken;
+            bool impersonating = token != IntPtr.Zero && Native.ImpersonateLoggedOnUser(token);
             try { _current = Read(); }
             catch { }
+            finally { if (impersonating) Native.RevertToSelf(); }
         }
     }
 
@@ -1019,8 +1200,9 @@ internal static class Ai
     // The engine with a live pid; the newest written_at among several.
     private static Engine FindEngine()
     {
-        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                                  "Strata", "procs");
+        string root = StrataHome.Root;
+        if (root == null) return null;
+        string dir = Path.Combine(root, "procs");
         if (!Directory.Exists(dir)) return null;
 
         Engine best = null;
@@ -1060,8 +1242,9 @@ internal static class Ai
         written = DateTime.MinValue;
         if (profile.Length == 0) return false;
 
-        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                                   "Strata", "runtime", profile + ".server.log");
+        string root = StrataHome.Root;
+        if (root == null) return false;
+        string path = Path.Combine(root, "runtime", profile + ".server.log");
         if (!File.Exists(path)) return false;
 
         try
@@ -1329,6 +1512,15 @@ internal static class Server
             return -1;
         }
 
+        // Pre-logon the window is SYSTEM and Strata's per-user folders are private
+        // to the user, so run the CLI with the user's own token when one is available.
+        if (StrataHome.Profile != null)
+        {
+            int asUser;
+            if (RunStrataAsProfileUser(cli, arguments, timeoutMs, out stdout, out stderr, out asUser))
+                return asUser;
+        }
+
         try
         {
             var psi = new ProcessStartInfo();
@@ -1341,6 +1533,27 @@ internal static class Server
             psi.StandardOutputEncoding = Encoding.UTF8;
             psi.StandardErrorEncoding = Encoding.UTF8;
             psi.WorkingDirectory = Path.GetDirectoryName(cli);
+
+            // Pre-logon the window runs as SYSTEM, but the CLI must act on the
+            // user profile that owns the Strata folder, not the service profile.
+            string profile = StrataHome.Profile;
+            if (profile != null)
+            {
+                string local = StrataHome.LocalAppData;
+                string temp = Path.Combine(local, "Temp");
+                psi.EnvironmentVariables["USERPROFILE"] = profile;
+                psi.EnvironmentVariables["LOCALAPPDATA"] = local;
+                psi.EnvironmentVariables["APPDATA"] = Path.Combine(profile, "AppData", "Roaming");
+                psi.EnvironmentVariables["USERNAME"] = Path.GetFileName(profile);
+                psi.EnvironmentVariables["TEMP"] = temp;
+                psi.EnvironmentVariables["TMP"] = temp;
+                string rootPath = Path.GetPathRoot(profile);
+                if (!string.IsNullOrEmpty(rootPath) && profile.Length > rootPath.Length)
+                {
+                    psi.EnvironmentVariables["HOMEDRIVE"] = rootPath.TrimEnd('\\');
+                    psi.EnvironmentVariables["HOMEPATH"] = profile.Substring(rootPath.Length - 1);
+                }
+            }
 
             StringBuilder ob = new StringBuilder();
             StringBuilder eb = new StringBuilder();
@@ -1380,11 +1593,154 @@ internal static class Server
         }
     }
 
+    // Runs the CLI as the user who owns the Strata folder (pre-logon the window
+    // itself is SYSTEM): the saved presets and runtime files are private to that
+    // user, and a swap has to stop and start the user's engine. Returns false
+    // when no token of that user could be obtained, so the caller falls back to
+    // running the CLI as SYSTEM with the profile's environment.
+    private static bool RunStrataAsProfileUser(string cli, string arguments, int timeoutMs,
+                                               out string stdout, out string stderr, out int code)
+    {
+        stdout = "";
+        stderr = "";
+        code = -2;
+        IntPtr token = StrataHome.ProfileToken;
+        if (token == IntPtr.Zero) return false;
+
+        string temp = Path.Combine(StrataHome.LocalAppData, "Temp");
+        if (!Directory.Exists(temp)) temp = Path.GetTempPath();
+        string stem = Guid.NewGuid().ToString("N");
+        string outFile = Path.Combine(temp, "gputm-strata-" + stem + ".out");
+        string errFile = Path.Combine(temp, "gputm-strata-" + stem + ".err");
+
+        try
+        {
+            string comspec = Environment.GetEnvironmentVariable("ComSpec");
+            if (string.IsNullOrEmpty(comspec))
+                comspec = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
+
+            // cmd.exe /d /s /c ""<cli>" <arguments> > "<out>" 2> "<err>""
+            // (/s strips the outer quotes, so the quoted CLI path stays intact.)
+            StringBuilder cmd = new StringBuilder();
+            cmd.Append('"').Append(comspec).Append("\" /d /s /c \"");
+            cmd.Append('"').Append(cli).Append("\" ").Append(arguments);
+            cmd.Append(" > \"").Append(outFile).Append("\" 2> \"").Append(errFile).Append("\"");
+            cmd.Append('"');
+
+            IntPtr env = BuildProfileEnvironment(StrataHome.Profile, StrataHome.LocalAppData);
+            var si = new Native.STARTUPINFO();
+            si.cb = Marshal.SizeOf(typeof(Native.STARTUPINFO));
+            var pi = new Native.PROCESS_INFORMATION();
+            uint flags = 0x08000000u | 0x00000400u;   // CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT
+            bool ok;
+            try
+            {
+                ok = Native.CreateProcessAsUser(token, null, cmd, IntPtr.Zero, IntPtr.Zero, false,
+                    flags, env, Path.GetDirectoryName(cli), ref si, out pi);
+                if (!ok)
+                {
+                    stderr = "Strata CLI launch as user failed err=" + Marshal.GetLastWin32Error();
+                    return false;
+                }
+            }
+            finally
+            {
+                if (env != IntPtr.Zero) Marshal.FreeHGlobal(env);
+            }
+
+            bool exited;
+            uint exitCode = 0;
+            try
+            {
+                exited = Native.WaitForSingleObject(pi.hProcess, (uint)timeoutMs) == 0;
+                if (!exited)
+                {
+                    KillTree(pi.dwProcessId);
+                    Native.WaitForSingleObject(pi.hProcess, 10000);
+                }
+                Native.GetExitCodeProcess(pi.hProcess, out exitCode);
+            }
+            finally
+            {
+                Native.CloseHandle(pi.hThread);
+                Native.CloseHandle(pi.hProcess);
+            }
+
+            stdout = ReadTextFile(outFile);
+            stderr = ReadTextFile(errFile);
+            if (!exited)
+            {
+                code = -3;
+                stderr = "Strata command timed out after " + (timeoutMs / 1000) + " s." + Environment.NewLine + stderr;
+            }
+            else
+            {
+                code = unchecked((int)exitCode);
+            }
+            return true;
+        }
+        finally
+        {
+            try { File.Delete(outFile); } catch { }
+            try { File.Delete(errFile); } catch { }
+        }
+    }
+
+    private static string ReadTextFile(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return "";
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                return sr.ReadToEnd();
+        }
+        catch { return ""; }
+    }
+
+    // Environment block for a child that runs under another profile's token:
+    // the window's environment with the profile paths substituted.
+    private static IntPtr BuildProfileEnvironment(string profile, string localAppData)
+    {
+        var vars = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Collections.DictionaryEntry de in Environment.GetEnvironmentVariables())
+        {
+            string k = de.Key as string, v = de.Value as string;
+            if (!string.IsNullOrEmpty(k) && v != null) vars[k] = v;
+        }
+        string temp = Path.Combine(localAppData, "Temp");
+        vars["USERPROFILE"] = profile;
+        vars["LOCALAPPDATA"] = localAppData;
+        vars["APPDATA"] = Path.Combine(profile, "AppData", "Roaming");
+        vars["USERNAME"] = Path.GetFileName(profile);
+        vars["TEMP"] = temp;
+        vars["TMP"] = temp;
+        string rootPath = Path.GetPathRoot(profile);
+        if (!string.IsNullOrEmpty(rootPath) && profile.Length > rootPath.Length)
+        {
+            vars["HOMEDRIVE"] = rootPath.TrimEnd('\\');
+            vars["HOMEPATH"] = profile.Substring(rootPath.Length - 1);
+        }
+
+        StringBuilder block = new StringBuilder();
+        foreach (KeyValuePair<string, string> kv in vars)
+            block.Append(kv.Key).Append('=').Append(kv.Value).Append('\0');
+        block.Append('\0');
+        byte[] raw = Encoding.Unicode.GetBytes(block.ToString());
+        IntPtr mem = Marshal.AllocHGlobal(raw.Length + 2);
+        Marshal.Copy(raw, 0, mem, raw.Length);
+        Marshal.WriteInt16(IntPtr.Add(mem, raw.Length), 0);
+        return mem;
+    }
+
     private static string FindStrataCli()
     {
-        string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                                    @"Strata\terminal\current\bin\strata.cmd");
-        if (File.Exists(local)) return local;
+        string root = StrataHome.Root;
+        if (root != null)
+        {
+            string local = Path.Combine(root, @"terminal\current\bin\strata.cmd");
+            if (File.Exists(local)) return local;
+        }
 
         foreach (string prog in new[]
         {
@@ -2251,6 +2607,8 @@ internal static class Native
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadLibrary(string name);
     [DllImport("kernel32.dll")]                  public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32.dll")]                  public static extern bool  CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern uint WaitForSingleObject(IntPtr h, uint milliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetExitCodeProcess(IntPtr h, out uint exitCode);
     [DllImport("kernel32.dll")]                  public static extern bool  AttachConsole(int pid);
     [DllImport("kernel32.dll")]                  public static extern bool  AllocConsole();
     [DllImport("user32.dll")]                    public static extern IntPtr GetThreadDesktop(int id);
@@ -2260,6 +2618,11 @@ internal static class Native
 
     [DllImport("wtsapi32.dll", SetLastError = true)]
     public static extern bool WTSQueryUserToken(uint sessionId, out IntPtr token);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool ImpersonateLoggedOnUser(IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool RevertToSelf();
 
     // CharSet.Unicode picks WTSEnumerateProcessesW: the ANSI variant returns
     // single-byte pProcessName strings that PtrToStringUni would read as UTF-16

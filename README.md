@@ -77,7 +77,7 @@ Nothing else to install - .NET Framework 4.8 ships with Windows 11.
 A zip plus autostart helpers is assembled in `dist\`:
 
     dist\GpuTempMon\             GpuTempMon.exe + runtime DLLs + README + *.bat
-    dist\GpuTempMon-0.2.1.zip    the same folder, zipped
+    dist\GpuTempMon-0.2.2.zip    the same folder, zipped
 
 `install-autostart.bat` (run as administrator) registers the daemon to start
 with Windows; `uninstall-autostart.bat` removes it. To rebuild the package:
@@ -186,8 +186,14 @@ Notes:
 
 - Requirements: the Strata terminal installed
   (`%LOCALAPPDATA%\Strata\terminal\current\bin\strata.cmd`) and the GpuTempMon
-  **window** running. The routes live in the window process, which runs as the
-  logged-in user; the session-0 daemon does not serve them.
+  **window** running. The routes live in the window process, which the
+  session-0 daemon keeps running even before sign-in.
+- They work before sign-in too. The logon-screen window runs as SYSTEM, so it
+  uses the Strata folder of the user profile that has Strata installed and runs
+  the Strata CLI with that user's own token (borrowed from a process the user
+  already runs, e.g. a boot-time Strata autostart). That is needed because the
+  saved presets and runtime files are private to the user; without such a
+  process the CLI runs as SYSTEM and sees an empty preset list.
 - A swap takes as long as the model needs to load - minutes for large models -
   and the request only returns when the new model is ready, so give the HTTP
   client a long timeout (e.g. `curl --max-time 1800`).

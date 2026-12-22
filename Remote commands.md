@@ -27,10 +27,14 @@ machine). Allow the port once, as administrator:
 ## Prerequisites
 
 - The GpuTempMon **window** is running on the GPU PC. These routes live in the
-  window process, which runs as the logged-in user; the session-0 daemon does
-  not serve them.
+  window process, which the session-0 daemon also runs before sign-in
+  (logon screen).
 - The Strata terminal is installed at
-  `%LOCALAPPDATA%\Strata\terminal\current\bin\strata.cmd`.
+  `%LOCALAPPDATA%\Strata\terminal\current\bin\strata.cmd`. Before sign-in the
+  window uses the Strata folder of the user profile that has Strata installed
+  and runs the CLI with that user's token (from a process the user already
+  runs, e.g. a boot-time Strata autostart); a preset list answered as SYSTEM
+  would be empty because the preset files are private to the user.
 
 ## 1. GetPresetModels
 
