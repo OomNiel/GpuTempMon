@@ -945,7 +945,6 @@ internal static class StrataHome
     private static string _profile;        // its user profile when that is not the current one, else null
     private static string _sid;            // the SID of that profile
     private static IntPtr _profileToken;   // duplicated token of that user, once obtained
-    private static bool _tokenTried;
 
     // The Strata data folder (...\AppData\Local\Strata), or null when no Strata exists.
     public static string Root
@@ -964,7 +963,12 @@ internal static class StrataHome
     // the user, so a SYSTEM process cannot read them without that user's token.
     // The token is borrowed from a process the user already runs in another
     // session (the boot-time Strata autostart). IntPtr.Zero in the normal case
-    // (the window already runs as the user) or when the user has no process.
+    // (the window already runs as the user) or while the user has no process yet.
+    // Only a successful borrow is cached: the donor process may start long after
+    // the window (a boot today had no user process for ten minutes), so a failed
+    // lookup is retried on the next call. A one-shot failure would otherwise
+    // leave the logon-screen window serving the empty SYSTEM preset list for
+    // GetPresetModels, and an empty AI status, until the next sign-in.
     public static IntPtr ProfileToken
     {
         get
@@ -973,8 +977,7 @@ internal static class StrataHome
             if (_profile == null) return IntPtr.Zero;
             lock (Sync)
             {
-                if (_tokenTried) return _profileToken;
-                _tokenTried = true;
+                if (_profileToken != IntPtr.Zero) return _profileToken;
                 _profileToken = FindProfileToken(_sid);
                 return _profileToken;
             }

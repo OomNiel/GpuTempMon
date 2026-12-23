@@ -16,7 +16,7 @@
     <Prefer32Bit>false</Prefer32Bit>
     <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>GpuTempMon</AssemblyName>
-    <Version>0.2.2</Version>
+    <Version>0.2.3</Version>
     <RootNamespace>GpuTempMon</RootNamespace>
     <!-- Keep the source compatible with the legacy bare-csc build documented
          in Program.cs (no modern language features). -->

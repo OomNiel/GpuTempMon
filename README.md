@@ -77,7 +77,7 @@ Nothing else to install - .NET Framework 4.8 ships with Windows 11.
 A zip plus autostart helpers is assembled in `dist\`:
 
     dist\GpuTempMon\             GpuTempMon.exe + runtime DLLs + README + *.bat
-    dist\GpuTempMon-0.2.2.zip    the same folder, zipped
+    dist\GpuTempMon-0.2.3.zip    the same folder, zipped
 
 `install-autostart.bat` (run as administrator) registers the daemon to start
 with Windows; `uninstall-autostart.bat` removes it. To rebuild the package:
